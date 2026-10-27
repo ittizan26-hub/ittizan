@@ -507,6 +507,71 @@ const DB = {
       : await SBC.from("user_challenges").insert({ challenge_id: cid, ...done });
     if (error) console.warn("DB.completeChallenge:", error.message);
   },
+  /* Load the signed-in user's progress from the database.
+     - Another user (or a first sign-in on this device): personal local data is reset,
+       then history, challenges and ratings are rebuilt from the database.
+     - Same user on the same device: local data is kept and completed/joined challenges
+       from the database are merged in.
+     Session minutes are not stored in the database, so they restart on a new device. */
+  async loadProgress() {
+    if (!SBC) return false;
+    const u = await uid();
+    if (!u) return false;
+    const [a, c, f] = await Promise.all([
+      SBC.from("user_activities").select("activity_id,status,completed_at"),
+      SBC.from("user_challenges").select("status,started_at,completed_at,challenges(challenge_key,challenge_name)"),
+      SBC.from("recommendation_feedback").select("activity_id,value"),
+    ]);
+    const err = a.error || c.error || f.error;
+    if (err) {
+      console.warn("DB.loadProgress:", err.message);
+      return false;
+    }
+    const fresh = S.puid !== u;
+    if (fresh) {
+      ["saved", "done", "chDone", "chJoin", "hist", "streak", "cust", "cs", "ch2", "fb", "sched", "cp", "mins", "xs", "dis", "sdis", "bd"].forEach(
+        (k) => (S[k] = structuredClone(D[k])),
+      );
+      S.cj = {};
+      S.puid = u;
+    }
+    const ch = c.data.filter((r) => r.challenges),
+      doneKeys = ch.filter((r) => r.status == "completed").map((r) => r.challenges.challenge_key),
+      openRows = ch.filter((r) => r.status == "in_progress");
+    S.chDone = [...new Set([...S.chDone, ...doneKeys])];
+    S.chJoin = [...new Set([...S.chJoin, ...ch.map((r) => r.challenges.challenge_key).filter((k) => k[0] == "c")])];
+    S.cj = S.cj || {};
+    S.cp = S.cp || {};
+    doneKeys.forEach((k) => {
+      if (NEED[k] && k[0] == "c") S.cp[k] = Math.max(S.cp[k] || 0, NEED[k]);
+      if (k[0] == "k") S.cj[k] = { ...(S.cj[k] || { at: Date.now(), log: [], pm: 0, mins: 0 }), st: "done" };
+    });
+    openRows.forEach((r) => {
+      const k = r.challenges.challenge_key;
+      if (k[0] == "k" && !S.cj[k]) S.cj[k] = { st: "active", at: Date.parse(r.started_at), log: [], pm: 0, mins: 0 };
+    });
+    S.fb = S.fb || {};
+    f.data.forEach((r) => (S.fb[r.activity_id] = r.value));
+    S.dis = [...new Set([...(S.dis || []), ...f.data.filter((r) => r.value == "down").map((r) => r.activity_id)])];
+    if (fresh) {
+      const H = [];
+      a.data
+        .filter((r) => r.status == "completed")
+        .forEach((r) => {
+          const x = ACTS.find((q) => q.id == r.activity_id);
+          if (x) H.push({ t: x.t, at: Date.parse(r.completed_at), type: "activity", i: x.i });
+        });
+      ch.filter((r) => r.status == "completed").forEach((r) =>
+        H.push({ t: r.challenges.challenge_name, at: Date.parse(r.completed_at), type: "challenge" }),
+      );
+      H.sort((x, y) => y.at - x.at);
+      S.hist = H;
+      S.done = H.length;
+      S.streak = Math.max(1, Math.min(7, 1 + Math.floor(S.done / 2)));
+    }
+    save();
+    return true;
+  },
 };
 const DK = "etzan_acc",
   dAcc = () => {
@@ -4705,6 +4770,7 @@ async function afterAuth(user) {
   save();
   go("pf");
   const r = await loadProfile(user.email);
+  if (r.ok) await DB.loadProgress().catch(() => false);
   S.tmp.pbusy = 0;
   if (!r.ok) {
     S.tmp.perr = (MSGE[r.e] || MSGE.unknown) + " لم نتمكن من تحميل ملفك الشخصي.";
@@ -4725,7 +4791,15 @@ function lateGate() {
   if (untouched) gate(true);
 }
 async function boot() {
-  const p = loadProfile(S.user.email).catch(() => ({ ok: false }));
+  const p = loadProfile(S.user.email)
+    .catch(() => ({ ok: false }))
+    .then((r) => {
+      if (r.ok)
+        DB.loadProgress()
+          .then((ok) => ok && S.step != "splash" && rr())
+          .catch(() => {});
+      return r;
+    });
   await Promise.race([p, new Promise((r) => setTimeout(r, 2500))]);
   if (S.step == "splash") gate(true);
   p.then(lateGate);
