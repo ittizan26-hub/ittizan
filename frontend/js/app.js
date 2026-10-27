@@ -4525,11 +4525,14 @@ const geo = () =>
   new Promise((ok, no) => {
     if (!navigator.geolocation) return no({ code: "unsupported" });
     navigator.geolocation.getCurrentPosition(
-      (p) => ok({ lat: p.coords.latitude, lon: p.coords.longitude }),
+      (p) => ok({ lat: +p.coords.latitude.toFixed(2), lon: +p.coords.longitude.toFixed(2) }), // approximate (~1 km) for privacy
       (e) => no({ code: e && e.code == 1 ? "denied" : "unavailable" }),
       { timeout: 12000, maximumAge: 6e5 },
     );
   });
+/* "Discover nearby" calls OpenStreetMap directly from the user's device with an approximate
+   location (rounded to about 1 km), because the public OSM servers reject requests from the
+   Supabase cloud (tested 2026-10-27). The location is not stored anywhere. */
 async function geocode(q) {
   const r = await fetch(
     "https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=ar&q=" + encodeURIComponent(q),
