@@ -442,6 +442,30 @@ const real = {
     return error ? { ok: false, e: er(error) } : { ok: true };
   },
 };
+/* ===== DB sync (Phase 2): records activity progress in Supabase when REAL.
+   The local state still drives the UI; a failed sync never blocks the user. ===== */
+const DB = {
+  async startActivity(aid) {
+    if (!SBC || !(await uid())) return null;
+    const { data, error } = await SBC.from("user_activities")
+      .insert({ activity_id: aid })
+      .select("user_activity_id")
+      .single();
+    if (error) {
+      console.warn("DB.startActivity:", error.message);
+      return null;
+    }
+    return data.user_activity_id;
+  },
+  async completeActivity(uaid, aid) {
+    if (!SBC || !(await uid())) return;
+    const done = { status: "completed", completed_at: new Date().toISOString() };
+    const { error } = uaid
+      ? await SBC.from("user_activities").update(done).eq("user_activity_id", uaid)
+      : await SBC.from("user_activities").insert({ activity_id: aid, ...done });
+    if (error) console.warn("DB.completeActivity:", error.message);
+  },
+};
 const DK = "etzan_acc",
   dAcc = () => {
     try {
@@ -1760,6 +1784,7 @@ const px = () => {
           t0: X.t0,
           sug: X.sug,
           sid: X.sid,
+          uaid: X.uaid,
         }
       : null;
   save();
@@ -1840,6 +1865,14 @@ function startX() {
   X.run = true;
   X.t0 = Date.now();
   if (X.kind == "ch" && !S.chJoin.includes(X.id)) S.chJoin.push(X.id);
+  if (X.kind == "act" && !X.uaid) {
+    const xr = X;
+    DB.startActivity(X.id).then((id) => {
+      if (!id) return;
+      xr.uaid = id;
+      if (X === xr) px();
+    });
+  }
   px();
   clearInterval(XI);
   XI = setInterval(xtick, 1000);
@@ -1906,7 +1939,10 @@ function saveX(next) {
       S.chDone.push(X.id);
       finish(it.t, "challenge");
     } else S.hist.unshift({ t: it.t, at: Date.now(), type: "session" });
-  } else if (X.full) finish(it.t, "activity", X.src);
+  } else if (X.full) {
+    finish(it.t, "activity", X.src);
+    if (X.kind == "act") DB.completeActivity(X.uaid, X.id);
+  }
   else S.hist.unshift({ t: it.t, at: Date.now(), type: "activity", part: true, i: it.i, src: X.src });
   S.hist[0].min = m;
   if (X.kind == "cu") S.hist[0].i = X.i;
