@@ -312,8 +312,11 @@ function ob() {
 <button class="btn" onclick="S.ob<3?(S.ob++,render()):go(S.user?'main':'auth')">${S.ob < 3 ? "التالي" : "ابدأ الآن"}</button>
 ${S.user ? '<button class="btn gh" style="margin-top:8px" onclick="gate(true)">تخطي</button>' : '<button class="btn gh" style="margin-top:8px" onclick="S.guest=true;S.tab=0;go(\'main\')">تصفّح كزائر</button>'}</div>`;
 }
-/* ===== AUTH: email only. AUTH = real Supabase REST when CFG is filled, otherwise an explicit local demo ===== */
-const CFG = { url: "", key: "" },
+/* ===== AUTH: email only. AUTH = real Supabase (supabase-js) when CFG is filled, otherwise an explicit local demo ===== */
+const CFG = {
+    url: "https://nsygtdxisgydzsddmmtr.supabase.co",
+    key: "sb_publishable_WQlC36K13Df7lGa38nlKww_xAz-Rtug", // public key, safe in the app (RLS protects the data)
+  },
   REAL = !!(CFG.url && CFG.key);
 const MSGE = {
   invalid: "الرمز غير صحيح، تأكد منه وحاول مرة ثانية.",
@@ -323,101 +326,95 @@ const MSGE = {
   cred: "البريد الإلكتروني أو كلمة المرور غير صحيحة.",
   exists: "هذا البريد مسجل مسبقاً، جرّب تسجيل الدخول.",
   unverified: "لم يتم تأكيد بريدك بعد.",
+  auth: "انتهت جلستك، سجّل دخولك من جديد.",
   unknown: "حدث خطأ غير متوقع، حاول لاحقاً.",
 };
-async function sb(path, body, tok, method, extra) {
-  try {
-    const r = await fetch(CFG.url + path, {
-      method: method || "POST",
-      headers: {
-        "Content-Type": "application/json",
-        apikey: CFG.key,
-        Authorization: "Bearer " + (tok || CFG.key),
-        ...(extra || {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    let j = {};
-    try {
-      j = await r.json();
-    } catch (e) {}
-    return { ok: r.ok, status: r.status, j };
-  } catch (e) {
-    return { ok: false, status: 0, net: true, j: {} };
-  }
-}
-const er = (r) => {
-  const j = r.j || {},
-    m = ((j.msg || j.message || j.error_description || "") + "").toLowerCase(),
-    c = j.error_code || "";
-  if (r.net) return "net";
-  if (r.status == 429 || /rate_limit/.test(c)) return "rate";
+/* Supabase client (supabase-js): keeps the session in its own storage and refreshes it
+   automatically, so requests keep working after the 1-hour access token expires. */
+const SBC = REAL && window.supabase ? window.supabase.createClient(CFG.url, CFG.key, {
+  auth: { persistSession: true, autoRefreshToken: true, storageKey: "etzan_auth" },
+}) : null;
+/* Map a Supabase error to one of the MSGE keys */
+const er = (error) => {
+  if (!error) return "unknown";
+  const status = error.status || 0,
+    c = error.code || "",
+    m = ((error.message || "") + "").toLowerCase();
+  if (error.name == "AuthRetryableFetchError" || error.name == "FunctionsFetchError" || /failed to fetch|network/.test(m)) return "net";
+  if (status == 429 || /rate_limit/.test(c)) return "rate";
   if (c == "otp_expired" || /expired/.test(m)) return "expired";
   if (c == "email_not_confirmed") return "unverified";
   if (c == "invalid_credentials") return "cred";
   if (c == "user_already_exists") return "exists";
-  if (r.status == 403 || r.status == 422 || /invalid|token/.test(m)) return "invalid";
+  if (status == 401 || c == "PGRST301" || c == "PGRST303" || /jwt/.test(m)) return "auth";
+  if (status == 403 || status == 422 || /invalid|token/.test(m)) return "invalid";
   return "unknown";
 };
+/* Current signed-in user id, or null when there is no valid session */
+const uid = async () => {
+  const { data } = await SBC.auth.getSession();
+  return (data && data.session && data.session.user && data.session.user.id) || null;
+};
+const userOf = (u, em) => ({ name: ((u && u.user_metadata) || {}).name || em.split("@")[0], email: em });
 const real = {
   async signUp(em, pw, nm) {
-    const r = await sb("/auth/v1/signup", { email: em, password: pw, data: { name: nm } });
-    if (!r.ok) return { ok: false, e: er(r) };
-    if (r.j && r.j.identities && !r.j.identities.length) return { ok: false, e: "exists" };
+    const { data, error } = await SBC.auth.signUp({ email: em, password: pw, options: { data: { name: nm } } });
+    if (error) return { ok: false, e: er(error) };
+    if (data && data.user && data.user.identities && !data.user.identities.length) return { ok: false, e: "exists" };
     return { ok: true };
   },
   async verify(em, code, type) {
-    const r = await sb("/auth/v1/verify", { type, email: em, token: code });
-    if (!r.ok) return { ok: false, e: er(r) };
-    S.sess = r.j;
-    const u = r.j.user || {};
-    return { ok: true, user: { name: (u.user_metadata || {}).name || em.split("@")[0], email: em } };
+    const { data, error } = await SBC.auth.verifyOtp({ email: em, token: code, type });
+    if (error) return { ok: false, e: er(error) };
+    S.sess = { user: { id: data.user.id } };
+    return { ok: true, user: userOf(data.user, em) };
   },
   async resend(em, type) {
-    const r =
+    const { error } =
       type == "recovery"
-        ? await sb("/auth/v1/recover", { email: em })
-        : await sb("/auth/v1/resend", { type: "signup", email: em });
-    return r.ok ? { ok: true } : { ok: false, e: er(r) };
+        ? await SBC.auth.resetPasswordForEmail(em)
+        : await SBC.auth.resend({ type: "signup", email: em });
+    return error ? { ok: false, e: er(error) } : { ok: true };
   },
   async login(em, pw) {
-    const r = await sb("/auth/v1/token?grant_type=password", { email: em, password: pw });
-    if (!r.ok) return { ok: false, e: er(r) };
-    S.sess = r.j;
-    const u = r.j.user || {};
-    return { ok: true, user: { name: (u.user_metadata || {}).name || em.split("@")[0], email: em } };
+    const { data, error } = await SBC.auth.signInWithPassword({ email: em, password: pw });
+    if (error) return { ok: false, e: er(error) };
+    S.sess = { user: { id: data.user.id } };
+    return { ok: true, user: userOf(data.user, em) };
   },
   async recover(em) {
-    const r = await sb("/auth/v1/recover", { email: em });
-    return r.ok ? { ok: true } : { ok: false, e: er(r) };
+    const { error } = await SBC.auth.resetPasswordForEmail(em);
+    return error ? { ok: false, e: er(error) } : { ok: true };
   },
   async setPassword(pw) {
-    const r = await sb("/auth/v1/user", { password: pw }, S.sess && S.sess.access_token, "PUT");
-    return r.ok ? { ok: true } : { ok: false, e: er(r) };
+    const { error } = await SBC.auth.updateUser({ password: pw });
+    if (error) return { ok: false, e: er(error) };
+    await SBC.auth.signOut({ scope: "local" });
+    return { ok: true };
   },
   async updateName(n) {
-    if (!S.sess) return { ok: true };
-    const t = S.sess.access_token,
-      r = await sb("/auth/v1/user", { data: { name: n } }, t, "PUT");
-    if (!r.ok) return { ok: false, e: er(r) };
-    const q = await sb("/rest/v1/profiles?id=eq." + S.sess.user.id, { name: n }, t, "PATCH");
-    return q.ok ? { ok: true } : { ok: false, e: er(q) };
+    const id = await uid();
+    if (!id) return { ok: false, e: "auth" };
+    const a = await SBC.auth.updateUser({ data: { name: n } });
+    if (a.error) return { ok: false, e: er(a.error) };
+    const { error } = await SBC.from("profiles").update({ name: n }).eq("id", id);
+    return error ? { ok: false, e: er(error) } : { ok: true };
   },
   async deleteAccount() {
-    if (!S.sess) return { ok: true };
-    const r = await sb("/functions/v1/delete-account", {}, S.sess.access_token);
-    return r.ok ? { ok: true } : { ok: false, e: er(r) };
+    if (!(await uid())) return { ok: false, e: "auth" };
+    const { error } = await SBC.functions.invoke("delete-account");
+    if (error) return { ok: false, e: er(error) };
+    await SBC.auth.signOut({ scope: "local" });
+    return { ok: true };
+  },
+  async signOut() {
+    await SBC.auth.signOut({ scope: "local" });
   },
   async getProfile(em) {
-    if (!S.sess || !S.sess.user) return { ok: false, e: "net" };
-    const r = await sb(
-      "/rest/v1/profiles?id=eq." + S.sess.user.id + "&select=gender,interests",
-      null,
-      S.sess.access_token,
-      "GET",
-    );
-    if (!r.ok) return { ok: false, e: er(r) };
-    const row = Array.isArray(r.j) ? r.j[0] : null;
+    const id = await uid();
+    if (!id) return { ok: false, e: "auth" };
+    const { data: row, error } = await SBC.from("profiles").select("gender,interests").eq("id", id).maybeSingle();
+    if (error) return { ok: false, e: er(error) };
     return {
       ok: true,
       p: row
@@ -426,26 +423,23 @@ const real = {
     };
   },
   async saveProfile(em, patch) {
-    if (!S.sess || !S.sess.user) return { ok: false, e: "net" };
+    const id = await uid();
+    if (!id) return { ok: false, e: "auth" };
     const b = {};
     if ("gender" in patch) b.gender = patch.gender === "" ? "none" : patch.gender;
     if ("interests" in patch) b.interests = patch.interests;
-    const r = await sb("/rest/v1/profiles?id=eq." + S.sess.user.id, b, S.sess.access_token, "PATCH", {
-      Prefer: "return=representation",
-    });
-    if (!r.ok) return { ok: false, e: er(r) };
-    return Array.isArray(r.j) && r.j.length ? { ok: true } : { ok: false, e: "unknown" };
+    const { data, error } = await SBC.from("profiles").update(b).eq("id", id).select("id");
+    if (error) return { ok: false, e: er(error) };
+    return data && data.length ? { ok: true } : { ok: false, e: "unknown" };
   },
   async feedback(id, v) {
-    if (!S.sess) return { ok: true };
-    const r = await sb(
-      "/rest/v1/recommendation_feedback?on_conflict=user_id,activity_id",
-      { user_id: S.sess.user.id, activity_id: id, value: v },
-      S.sess.access_token,
-      "POST",
-      { Prefer: "resolution=merge-duplicates,return=minimal" },
+    const u = await uid();
+    if (!u) return { ok: false, e: "auth" };
+    const { error } = await SBC.from("recommendation_feedback").upsert(
+      { user_id: u, activity_id: id, value: v },
+      { onConflict: "user_id,activity_id" },
     );
-    return r.ok ? { ok: true } : { ok: false, e: er(r) };
+    return error ? { ok: false, e: er(error) } : { ok: true };
   },
 };
 const DK = "etzan_acc",
@@ -1038,7 +1032,7 @@ ${
         .join("")}`
     : ""
 }
-<h2>إدارة الحساب</h2><div class="card"><p style="margin:0 0 16px">حذف الحساب يزيل بياناتك واهتماماتك وتقدمك نهائياً.</p><button class="btn sec dz" onclick="askDel()">حذف الحساب</button></div><button class="btn gh" onclick="S.ob=0;go('ob')">إعادة شاشات التعريف</button><button class="btn gh" onclick="go('ds')">نظام التصميم</button><button class="btn gh" onclick="clearInterval(tm);S.sess=null;S.user=null;S.guest=false;S.ob=0;S.tmp={mode:'login'};save();go('ob')">تسجيل الخروج</button></div>`;
+<h2>إدارة الحساب</h2><div class="card"><p style="margin:0 0 16px">حذف الحساب يزيل بياناتك واهتماماتك وتقدمك نهائياً.</p><button class="btn sec dz" onclick="askDel()">حذف الحساب</button></div><button class="btn gh" onclick="S.ob=0;go('ob')">إعادة شاشات التعريف</button><button class="btn gh" onclick="go('ds')">نظام التصميم</button><button class="btn gh" onclick="clearInterval(tm);AUTH.signOut&&AUTH.signOut();S.sess=null;S.user=null;S.guest=false;S.ob=0;S.tmp={mode:'login'};save();go('ob')">تسجيل الخروج</button></div>`;
 }
 
 function ds() {
@@ -4654,7 +4648,7 @@ async function boot() {
 }
 function pfview() {
   const e = S.tmp.perr;
-  return `<div class="scr fade xsc" style="text-align:center"><div class="logo" style="margin:48px auto 16px">${STAR}</div>${e ? `<h1>تعذّر تجهيز حسابك</h1><p role="alert" class="er">${e}</p><div class="xf"><button class="btn" onclick="afterAuth(S.user)">إعادة المحاولة</button><button class="btn gh" style="margin-top:8px" onclick="S.user=null;S.sess=null;S.tmp={mode:'login'};save();go('auth')">تسجيل الخروج</button></div>` : `<h1>جارٍ تجهيز حسابك...</h1><p role="status">لحظات ونكون جاهزين.</p>`}</div>`;
+  return `<div class="scr fade xsc" style="text-align:center"><div class="logo" style="margin:48px auto 16px">${STAR}</div>${e ? `<h1>تعذّر تجهيز حسابك</h1><p role="alert" class="er">${e}</p><div class="xf"><button class="btn" onclick="afterAuth(S.user)">إعادة المحاولة</button><button class="btn gh" style="margin-top:8px" onclick="AUTH.signOut&&AUTH.signOut();S.user=null;S.sess=null;S.tmp={mode:'login'};save();go('auth')">تسجيل الخروج</button></div>` : `<h1>جارٍ تجهيز حسابك...</h1><p role="status">لحظات ونكون جاهزين.</p>`}</div>`;
 }
 function gdview() {
   const on = !S.tmp.gfrom && !hasProfile().i,
