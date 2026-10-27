@@ -465,6 +465,48 @@ const DB = {
       : await SBC.from("user_activities").insert({ activity_id: aid, ...done });
     if (error) console.warn("DB.completeActivity:", error.message);
   },
+  /* challenges: the frontend uses keys (c1..c6, k1..k11); the database uses numeric ids */
+  _chIds: null,
+  async challengeId(key) {
+    if (!this._chIds) {
+      const { data, error } = await SBC.from("challenges").select("challenge_id,challenge_key");
+      if (error) {
+        console.warn("DB.challengeId:", error.message);
+        return null;
+      }
+      this._chIds = Object.fromEntries(data.map((r) => [r.challenge_key, r.challenge_id]));
+    }
+    return this._chIds[key] || null;
+  },
+  async openChallengeRow(cid) {
+    const { data } = await SBC.from("user_challenges")
+      .select("user_challenge_id")
+      .eq("challenge_id", cid)
+      .eq("status", "in_progress")
+      .order("started_at", { ascending: false })
+      .limit(1);
+    return (data && data[0] && data[0].user_challenge_id) || null;
+  },
+  /* joining: one in_progress row per challenge (not duplicated if the user re-joins) */
+  async joinChallenge(key) {
+    if (!SBC || !(await uid())) return;
+    const cid = await this.challengeId(key);
+    if (!cid || (await this.openChallengeRow(cid))) return;
+    const { error } = await SBC.from("user_challenges").insert({ challenge_id: cid });
+    if (error) console.warn("DB.joinChallenge:", error.message);
+  },
+  /* completing: closes the open row, or records a completed row if none exists */
+  async completeChallenge(key) {
+    if (!SBC || !(await uid())) return;
+    const cid = await this.challengeId(key);
+    if (!cid) return;
+    const done = { status: "completed", completed_at: new Date().toISOString() },
+      open = await this.openChallengeRow(cid);
+    const { error } = open
+      ? await SBC.from("user_challenges").update(done).eq("user_challenge_id", open)
+      : await SBC.from("user_challenges").insert({ challenge_id: cid, ...done });
+    if (error) console.warn("DB.completeChallenge:", error.message);
+  },
 };
 const DK = "etzan_acc",
   dAcc = () => {
@@ -1864,7 +1906,10 @@ function startX() {
   X.acc = 0;
   X.run = true;
   X.t0 = Date.now();
-  if (X.kind == "ch" && !S.chJoin.includes(X.id)) S.chJoin.push(X.id);
+  if (X.kind == "ch" && !S.chJoin.includes(X.id)) {
+    S.chJoin.push(X.id);
+    DB.joinChallenge(X.id);
+  }
   if (X.kind == "act" && !X.uaid) {
     const xr = X;
     DB.startActivity(X.id).then((id) => {
@@ -1937,6 +1982,7 @@ function saveX(next) {
     S.cp[X.id] = cp;
     if (cp >= NEED[X.id] && !S.chDone.includes(X.id)) {
       S.chDone.push(X.id);
+      DB.completeChallenge(X.id);
       finish(it.t, "challenge");
     } else S.hist.unshift({ t: it.t, at: Date.now(), type: "session" });
   } else if (X.full) {
@@ -3996,6 +4042,7 @@ function chAfter(c) {
     j.doneAt = Date.now();
     if (!S.chDone.includes(c.id)) {
       S.chDone.push(c.id);
+      DB.completeChallenge(c.id);
       finish(c.t, "challenge");
     }
     return "أنجزت التحدي «" + c.t + "». شغل جميل!";
@@ -4049,6 +4096,7 @@ function chJoin(id) {
   if (!c) return;
   const had = cjGet(c);
   chEnsureActive(c);
+  DB.joinChallenge(c.id);
   save();
   rr();
   toast(had && had.st != "active" ? "رجعت للتحدي، تقدّمك محفوظ" : "انضممت للتحدي. ابدأ بخطوة صغيرة");
