@@ -507,6 +507,25 @@ const DB = {
       : await SBC.from("user_challenges").insert({ challenge_id: cid, ...done });
     if (error) console.warn("DB.completeChallenge:", error.message);
   },
+  /* states: the mood detected from what the user typed (bored, stress, ...) is recorded in user_states */
+  _stIds: null,
+  _lastSt: null,
+  async recordState(key) {
+    if (!key || !SBC || !(await uid())) return;
+    if (!this._stIds) {
+      const { data, error } = await SBC.from("states").select("state_id,state_key");
+      if (error) return console.warn("DB.recordState:", error.message);
+      this._stIds = Object.fromEntries(data.map((r) => [r.state_key, r.state_id]));
+    }
+    const sid = this._stIds[key];
+    if (!sid) return;
+    /* the same state within a minute is a repeated search, not a new mood: skip it */
+    const now = Date.now();
+    if (this._lastSt && this._lastSt.key == key && now - this._lastSt.at < 60000) return;
+    this._lastSt = { key, at: now };
+    const { error } = await SBC.from("user_states").insert({ state_id: sid });
+    if (error) console.warn("DB.recordState:", error.message);
+  },
   /* Load the signed-in user's progress from the database.
      - Another user (or a first sign-in on this device): personal local data is reset,
        then history, challenges and ratings are rebuilt from the database.
@@ -5171,6 +5190,7 @@ async function runSearch(q) {
   S.sr = r;
   S.sbusy = false;
   S.ia = analyze(q);
+  DB.recordState(S.ia.mood);
   rr();
 }
 function disc() {
