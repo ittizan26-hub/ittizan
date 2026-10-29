@@ -1,0 +1,4 @@
+# Netlify hosting settings: publish only the app (the frontend folder), no build step.
+[build]
+  publish = "frontend"
+  command = ""
