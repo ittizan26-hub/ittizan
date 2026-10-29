@@ -457,13 +457,26 @@ const DB = {
     }
     return data.user_activity_id;
   },
-  async completeActivity(uaid, aid) {
+  async completeActivity(uaid, aid, m) {
     if (!SBC || !(await uid())) return;
-    const done = { status: "completed", completed_at: new Date().toISOString() };
+    const done = { status: "completed", completed_at: new Date().toISOString(), minutes: m || null };
     const { error } = uaid
       ? await SBC.from("user_activities").update(done).eq("user_activity_id", uaid)
       : await SBC.from("user_activities").insert({ activity_id: aid, ...done });
     if (error) console.warn("DB.completeActivity:", error.message);
+  },
+  /* stopped before the end: the row stays in_progress and keeps the minutes spent */
+  async partialActivity(uaid, aid, m) {
+    if (!SBC || !(await uid())) return;
+    const { error } = uaid
+      ? await SBC.from("user_activities").update({ minutes: m }).eq("user_activity_id", uaid)
+      : await SBC.from("user_activities").insert({ activity_id: aid, minutes: m });
+    if (error) console.warn("DB.partialActivity:", error.message);
+  },
+  async addFocus(m) {
+    if (!m || m < 1 || !SBC || !(await uid())) return;
+    const { error } = await SBC.from("focus_sessions").insert({ minutes: Math.round(m) });
+    if (error) console.warn("DB.addFocus:", error.message);
   },
   /* challenges: the frontend uses keys (c1..c6, k1..k11); the database uses numeric ids */
   _chIds: null,
@@ -478,34 +491,76 @@ const DB = {
     }
     return this._chIds[key] || null;
   },
-  async openChallengeRow(cid) {
+  /* calls for the same challenge run one after another, so a join, a step and a completion
+     made in quick succession never create two rows or arrive out of order */
+  _q: {},
+  _seq(key, fn) {
+    const p = (this._q[key] || Promise.resolve()).then(fn).catch((e) => console.warn("DB:", e && e.message));
+    this._q[key] = p;
+    return p;
+  },
+  /* the current row of a challenge: joined, paused or left (not completed); created if missing */
+  async challengeRow(key) {
+    if (!SBC || !(await uid())) return null;
+    const cid = await this.challengeId(key);
+    if (!cid) return null;
     const { data } = await SBC.from("user_challenges")
       .select("user_challenge_id")
       .eq("challenge_id", cid)
-      .eq("status", "in_progress")
+      .neq("status", "completed")
       .order("started_at", { ascending: false })
       .limit(1);
-    return (data && data[0] && data[0].user_challenge_id) || null;
+    if (data && data[0]) return data[0].user_challenge_id;
+    const { data: n, error } = await SBC.from("user_challenges")
+      .insert({ challenge_id: cid })
+      .select("user_challenge_id")
+      .single();
+    if (error) {
+      console.warn("DB.challengeRow:", error.message);
+      return null;
+    }
+    return n.user_challenge_id;
   },
-  /* joining: one in_progress row per challenge (not duplicated if the user re-joins) */
-  async joinChallenge(key) {
-    if (!SBC || !(await uid())) return;
-    const cid = await this.challengeId(key);
-    if (!cid || (await this.openChallengeRow(cid))) return;
-    const { error } = await SBC.from("user_challenges").insert({ challenge_id: cid });
-    if (error) console.warn("DB.joinChallenge:", error.message);
+  /* join (quick challenges: j is null), and for long challenges also pause, leave and resume */
+  syncChallenge(key, j) {
+    return this._seq(key, async () => {
+      const id = await this.challengeRow(key);
+      if (!id || !j) return;
+      const st = { active: "in_progress", paused: "paused", left: "left" }[j.st];
+      if (!st) return;
+      const at = st == "paused" ? j.pausedAt : st == "left" ? j.leftAt : null;
+      const { error } = await SBC.from("user_challenges")
+        .update({ status: st, paused_ms: Math.round(j.pm || 0), stopped_at: at ? new Date(at).toISOString() : null })
+        .eq("user_challenge_id", id);
+      if (error) console.warn("DB.syncChallenge:", error.message);
+    });
   },
-  /* completing: closes the open row, or records a completed row if none exists */
-  async completeChallenge(key) {
-    if (!SBC || !(await uid())) return;
-    const cid = await this.challengeId(key);
-    if (!cid) return;
-    const done = { status: "completed", completed_at: new Date().toISOString() },
-      open = await this.openChallengeRow(cid);
-    const { error } = open
-      ? await SBC.from("user_challenges").update(done).eq("user_challenge_id", open)
-      : await SBC.from("user_challenges").insert({ challenge_id: cid, ...done });
-    if (error) console.warn("DB.completeChallenge:", error.message);
+  joinChallenge(key) {
+    return this.syncChallenge(key, null);
+  },
+  /* progress inside a challenge: a session, a step, or an activity that counted toward it */
+  logChallenge(key, { source, step = null, m = 0 }) {
+    return this._seq(key, async () => {
+      const id = await this.challengeRow(key);
+      if (!id) return;
+      const { error } = await SBC.from("user_challenge_logs").insert({
+        user_challenge_id: id,
+        source,
+        step_index: step,
+        minutes: Math.max(0, Math.round(m || 0)),
+      });
+      if (error) console.warn("DB.logChallenge:", error.message);
+    });
+  },
+  completeChallenge(key) {
+    return this._seq(key, async () => {
+      const id = await this.challengeRow(key);
+      if (!id) return;
+      const { error } = await SBC.from("user_challenges")
+        .update({ status: "completed", completed_at: new Date().toISOString(), stopped_at: null })
+        .eq("user_challenge_id", id);
+      if (error) console.warn("DB.completeChallenge:", error.message);
+    });
   },
   /* states: the mood detected from what the user typed (bored, stress, ...) is recorded in user_states */
   _stIds: null,
@@ -526,22 +581,25 @@ const DB = {
     const { error } = await SBC.from("user_states").insert({ state_id: sid });
     if (error) console.warn("DB.recordState:", error.message);
   },
-  /* Load the signed-in user's progress from the database.
-     - Another user (or a first sign-in on this device): personal local data is reset,
-       then history, challenges and ratings are rebuilt from the database.
-     - Same user on the same device: local data is kept and completed/joined challenges
-       from the database are merged in.
-     Session minutes are not stored in the database, so they restart on a new device. */
+  /* Load the signed-in user's progress from the database and rebuild everything that is stored there:
+     history, achievements count, minutes, streak, badges, challenge progress and ratings.
+     - Another user (or a first sign-in on this device): personal local data is reset first.
+     - Same user: things not stored in the database yet (favorites, custom activities, schedule)
+       stay as they are, and history entries of custom activities are kept. */
   async loadProgress() {
     if (!SBC) return false;
     const u = await uid();
     if (!u) return false;
-    const [a, c, f] = await Promise.all([
-      SBC.from("user_activities").select("activity_id,status,completed_at"),
-      SBC.from("user_challenges").select("status,started_at,completed_at,challenges(challenge_key,challenge_name)"),
+    const [a, c, l, fo, f] = await Promise.all([
+      SBC.from("user_activities").select("activity_id,status,started_at,completed_at,minutes"),
+      SBC.from("user_challenges").select(
+        "user_challenge_id,status,started_at,completed_at,paused_ms,stopped_at,challenges(challenge_key,challenge_name)",
+      ),
+      SBC.from("user_challenge_logs").select("user_challenge_id,source,step_index,minutes,logged_at").order("logged_at"),
+      SBC.from("focus_sessions").select("minutes,completed_at"),
       SBC.from("recommendation_feedback").select("activity_id,value"),
     ]);
-    const err = a.error || c.error || f.error;
+    const err = a.error || c.error || l.error || fo.error || f.error;
     if (err) {
       console.warn("DB.loadProgress:", err.message);
       return false;
@@ -551,43 +609,87 @@ const DB = {
       ["saved", "done", "chDone", "chJoin", "hist", "streak", "cust", "cs", "ch2", "fb", "sched", "cp", "mins", "xs", "dis", "sdis", "bd"].forEach(
         (k) => (S[k] = structuredClone(D[k])),
       );
-      S.cj = {};
       S.puid = u;
     }
-    const ch = c.data.filter((r) => r.challenges),
-      doneKeys = ch.filter((r) => r.status == "completed").map((r) => r.challenges.challenge_key),
-      openRows = ch.filter((r) => r.status == "in_progress");
-    S.chDone = [...new Set([...S.chDone, ...doneKeys])];
-    S.chJoin = [...new Set([...S.chJoin, ...ch.map((r) => r.challenges.challenge_key).filter((k) => k[0] == "c")])];
-    S.cj = S.cj || {};
-    S.cp = S.cp || {};
-    doneKeys.forEach((k) => {
-      if (NEED[k] && k[0] == "c") S.cp[k] = Math.max(S.cp[k] || 0, NEED[k]);
-      if (k[0] == "k") S.cj[k] = { ...(S.cj[k] || { at: Date.now(), log: [], pm: 0, mins: 0 }), st: "done" };
+    const T = (x) => (x ? Date.parse(x) : Date.now()),
+      isSes = (s) => s == "session" || /^s\d+$/.test(s),
+      H = [];
+    let mins = 0;
+    /* activities */
+    a.data.forEach((r) => {
+      const x = ACTS.find((q) => q.id == r.activity_id);
+      if (!x) return;
+      mins += r.minutes || 0;
+      if (r.status == "completed") H.push({ t: x.t, at: T(r.completed_at), type: "activity", i: x.i, min: r.minutes || undefined });
+      else if (r.minutes) H.push({ t: x.t, at: T(r.started_at), type: "activity", part: true, i: x.i, min: r.minutes });
     });
-    openRows.forEach((r) => {
-      const k = r.challenges.challenge_key;
-      if (k[0] == "k" && !S.cj[k]) S.cj[k] = { st: "active", at: Date.parse(r.started_at), log: [], pm: 0, mins: 0 };
+    /* challenges: the latest row of each challenge holds its state; logs hold the progress */
+    const rows = c.data.filter((r) => r.challenges).sort((x, y) => T(x.started_at) - T(y.started_at)),
+      logsOf = (id) => l.data.filter((g) => g.user_challenge_id == id),
+      ST = { in_progress: "active", paused: "paused", left: "left", completed: "done" };
+    S.chDone = [];
+    S.chJoin = [];
+    S.cp = {};
+    S.cj = {};
+    S.cs = {};
+    rows.forEach((r) => {
+      const k = r.challenges.challenge_key,
+        ch = chAll().find((q) => q.id == k),
+        L = logsOf(r.user_challenge_id),
+        done = r.status == "completed",
+        ses = L.filter((g) => isSes(g.source));
+      if (done && !S.chDone.includes(k)) S.chDone.push(k);
+      ses.forEach((g, n) => {
+        mins += g.minutes || 0;
+        const last = done && k[0] == "c" && n == ses.length - 1; // the session that completed a quick challenge
+        if (last) return;
+        const stp = ch && ch.st && g.step_index != null && ch.st[g.step_index];
+        H.push(
+          g.source == "session" || g.step_index != null
+            ? { t: stp ? stp.t : ch ? ch.t : r.challenges.challenge_name, at: T(g.logged_at), type: "session", min: g.minutes }
+            : { t: ch ? ch.t : r.challenges.challenge_name, at: T(g.logged_at), type: "activity", part: true, min: g.minutes },
+        );
+      });
+      if (done) {
+        const ls = ses.slice(-1)[0];
+        H.push({ t: r.challenges.challenge_name, at: T(r.completed_at), type: "challenge", min: k[0] == "c" && ls ? ls.minutes : undefined });
+      }
+      if (k[0] == "c") {
+        if (!S.chJoin.includes(k)) S.chJoin.push(k);
+        const sum = ses.reduce((s, g) => s + (g.minutes || 0), 0);
+        S.cp[k] = NEED[k] ? Math.min(NEED[k], done ? NEED[k] : sum) : sum;
+      } else {
+        S.cj[k] = {
+          st: ST[r.status] || "active",
+          at: T(r.started_at),
+          log: L.map((g) => ({ t: T(g.logged_at), ref: g.source, m: g.minutes, ...(g.step_index != null ? { step: g.step_index } : {}) })),
+          pm: Number(r.paused_ms) || 0,
+          mins: L.reduce((s, g) => s + (g.minutes || 0), 0),
+          ...(r.status == "paused" ? { pausedAt: T(r.stopped_at) } : {}),
+          ...(r.status == "left" ? { leftAt: T(r.stopped_at) } : {}),
+          ...(done ? { doneAt: T(r.completed_at) } : {}),
+        };
+        S.cs[k] = [...new Set(L.filter((g) => g.step_index != null).map((g) => g.step_index))];
+      }
     });
-    S.fb = S.fb || {};
+    /* focus sessions */
+    fo.data.forEach((r) => H.push({ t: "جلسة تركيز " + r.minutes + " دقيقة", at: T(r.completed_at), type: "focus" }));
+    /* custom activities are not in the database yet: keep their local history */
+    (S.hist || []).filter((h) => h.k == "cu").forEach((h) => {
+      H.push(h);
+      mins += h.min || 0;
+    });
+    H.sort((x, y) => y.at - x.at);
+    S.hist = H;
+    S.done = H.filter((h) => !h.part && h.type != "session").length;
+    S.mins = mins;
+    S.streak = Math.max(1, Math.min(7, 1 + Math.floor(S.done / 2)));
+    /* ratings */
+    S.fb = {};
     f.data.forEach((r) => (S.fb[r.activity_id] = r.value));
     S.dis = [...new Set([...(S.dis || []), ...f.data.filter((r) => r.value == "down").map((r) => r.activity_id)])];
-    if (fresh) {
-      const H = [];
-      a.data
-        .filter((r) => r.status == "completed")
-        .forEach((r) => {
-          const x = ACTS.find((q) => q.id == r.activity_id);
-          if (x) H.push({ t: x.t, at: Date.parse(r.completed_at), type: "activity", i: x.i });
-        });
-      ch.filter((r) => r.status == "completed").forEach((r) =>
-        H.push({ t: r.challenges.challenge_name, at: Date.parse(r.completed_at), type: "challenge" }),
-      );
-      H.sort((x, y) => y.at - x.at);
-      S.hist = H;
-      S.done = H.length;
-      S.streak = Math.max(1, Math.min(7, 1 + Math.floor(S.done / 2)));
-    }
+    /* badges follow from the rebuilt progress (no celebration for ones already earned) */
+    S.bd = [...new Set([...(S.bd || []), ...BD.filter((b) => b.ok()).map((b) => b.id)])];
     save();
     return true;
   },
@@ -1125,6 +1227,7 @@ function runF() {
       S.run = false;
       S.fr = S.fsec;
       finish("جلسة تركيز", "focus");
+      DB.addFocus(S.fsec / 60);
       toast("انتهت الجلسة");
       return render();
     }
@@ -1732,6 +1835,7 @@ function doneF() {
   F.ph = "done";
   F.full = true;
   finish("جلسة تركيز " + F.dur + " دقيقة", "focus");
+  DB.addFocus(F.dur);
   render();
   cel();
 }
@@ -1742,7 +1846,10 @@ function endF() {
   F.ph = "done";
   F.full = false;
   const m = Math.round(F.el / 60);
-  if (F.el >= 300) finish("جلسة تركيز " + m + " دقيقة", "focus");
+  if (F.el >= 300) {
+    finish("جلسة تركيز " + m + " دقيقة", "focus");
+    DB.addFocus(m);
+  }
   F.rec = F.el >= 300;
   render();
 }
@@ -2064,6 +2171,7 @@ function saveX(next) {
   else if (X.kind == "ch") {
     const cp = Math.min(NEED[X.id], ((S.cp || {})[X.id] || 0) + m);
     S.cp[X.id] = cp;
+    DB.logChallenge(X.id, { source: "session", m });
     if (cp >= NEED[X.id] && !S.chDone.includes(X.id)) {
       S.chDone.push(X.id);
       DB.completeChallenge(X.id);
@@ -2071,11 +2179,16 @@ function saveX(next) {
     } else S.hist.unshift({ t: it.t, at: Date.now(), type: "session" });
   } else if (X.full) {
     finish(it.t, "activity", X.src);
-    if (X.kind == "act") DB.completeActivity(X.uaid, X.id);
+    if (X.kind == "act") DB.completeActivity(X.uaid, X.id, m);
+  } else {
+    S.hist.unshift({ t: it.t, at: Date.now(), type: "activity", part: true, i: it.i, src: X.src });
+    if (X.kind == "act") DB.partialActivity(X.uaid, X.id, m);
   }
-  else S.hist.unshift({ t: it.t, at: Date.now(), type: "activity", part: true, i: it.i, src: X.src });
   S.hist[0].min = m;
-  if (X.kind == "cu") S.hist[0].i = X.i;
+  if (X.kind == "cu") {
+    S.hist[0].i = X.i;
+    S.hist[0].k = "cu"; // custom activities are kept locally until they are stored in the database
+  }
   if (X.full && (X.kind == "act" || X.kind == "cu")) {
     const cn = chContrib(X.i, m, X.part || "solo", X.kind + X.id);
     if (cn.length) S.tmp.cnote = cn.join(" · ");
@@ -4145,13 +4258,16 @@ function chContrib(i, m, part, ref) {
     if (m < (r.min || 1)) return;
     if (r.part && part != r.part) return;
     if (r.perDay && (j.log || []).some((l) => new Date(l.t).toDateString() == day)) return;
-    if (c.kind == "count") j.log.push({ t: Date.now(), ref, m });
-    else if (c.gen) {
+    if (c.kind == "count") {
+      j.log.push({ t: Date.now(), ref, m });
+      DB.logChallenge(c.id, { source: ref, m });
+    } else if (c.gen) {
       const a = (S.cs[c.id] = S.cs[c.id] || []),
         nx = c.st.findIndex((_, k) => !a.includes(k));
       if (nx < 0) return;
       a.push(nx);
       j.log.push({ t: Date.now(), ref, m, step: nx });
+      DB.logChallenge(c.id, { source: ref, step: nx, m });
     } else return;
     j.mins = (j.mins || 0) + m;
     out.push(chAfter(c));
@@ -4166,21 +4282,25 @@ function csDone() {
     const j = chEnsureActive(c),
       a = (S.cs[cid] = S.cs[cid] || []),
       m = Math.max(1, Math.round(X.el / 60));
+    DB.syncChallenge(cid, j);
     if (!a.includes(+ix)) {
       a.push(+ix);
       j.log.push({ t: Date.now(), ref: "s" + ix, m });
       j.mins = (j.mins || 0) + m;
+      DB.logChallenge(cid, { source: "s" + ix, step: +ix, m });
     }
     S.hist.unshift({ t: X.it.t, at: Date.now(), type: "session" });
     S.tmp.cnote = chAfter(c);
-  } else S.hist.unshift({ t: X.it.t, at: Date.now(), type: "activity", part: true });
+  } else {
+    S.hist.unshift({ t: X.it.t, at: Date.now(), type: "activity", part: true });
+    DB.logChallenge(cid, { source: "s" + ix, m: Math.max(1, Math.round(X.el / 60)) }); // a step started but not finished
+  }
 }
 function chJoin(id) {
   const c = CHM.find((x) => x.id == id);
   if (!c) return;
   const had = cjGet(c);
-  chEnsureActive(c);
-  DB.joinChallenge(c.id);
+  DB.syncChallenge(c.id, chEnsureActive(c));
   save();
   rr();
   toast(had && had.st != "active" ? "رجعت للتحدي، تقدّمك محفوظ" : "انضممت للتحدي. ابدأ بخطوة صغيرة");
@@ -4191,6 +4311,7 @@ function chPause(id) {
   if (!j || j.st != "active") return;
   j.st = "paused";
   j.pausedAt = Date.now();
+  DB.syncChallenge(id, j);
   save();
   rr();
   toast("أوقفنا التحدي مؤقتًا، ارجع وقتما تحب");
@@ -4209,6 +4330,7 @@ function chLeave(id) {
   if (!j || j.st == "done") return;
   j.st = "left";
   j.leftAt = Date.now();
+  DB.syncChallenge(id, j);
   save();
   rr();
   toast("تركت التحدي. تقدّمك محفوظ");
