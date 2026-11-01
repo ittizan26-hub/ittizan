@@ -281,9 +281,11 @@ function toggleSave(k) {
   if (i < 0) {
     S.saved = S.saved.filter((x) => x != k);
     S.saved.push(k);
+    DB.setFavorite(k, true);
     toast("تمت الإضافة إلى المفضلة");
   } else {
     S.saved.splice(i, 1);
+    DB.setFavorite(k, false);
     toast("تمت الإزالة من المفضلة");
   }
   save();
@@ -562,6 +564,23 @@ const DB = {
       if (error) console.warn("DB.completeChallenge:", error.message);
     });
   },
+  /* favorites: the app keys are "a<activity id>", "c<challenge key>" and "p<place name>";
+     each is stored as one row with the matching column */
+  setFavorite(k, on) {
+    return this._seq("fav:" + k, async () => {
+      if (!SBC || !(await uid())) return;
+      const id = k.slice(1);
+      let col, val;
+      if (k[0] == "a") (col = "activity_id"), (val = +id);
+      else if (k[0] == "c") (col = "challenge_id"), (val = await this.challengeId(id));
+      else if (k[0] == "p") (col = "place_key"), (val = (PLACES.find((x) => x.n == id) || {}).id);
+      if (!col || !val) return;
+      const { error } = on
+        ? await SBC.from("user_favorites").insert({ [col]: val })
+        : await SBC.from("user_favorites").delete().eq(col, val);
+      if (error && error.code != "23505") console.warn("DB.setFavorite:", error.message); // 23505: already saved
+    });
+  },
   /* states: the mood detected from what the user typed (bored, stress, ...) is recorded in user_states */
   _stIds: null,
   _lastSt: null,
@@ -584,13 +603,13 @@ const DB = {
   /* Load the signed-in user's progress from the database and rebuild everything that is stored there:
      history, achievements count, minutes, streak, badges, challenge progress and ratings.
      - Another user (or a first sign-in on this device): personal local data is reset first.
-     - Same user: things not stored in the database yet (favorites, custom activities, schedule)
+     - Same user: things not stored in the database yet (custom activities, schedule)
        stay as they are, and history entries of custom activities are kept. */
   async loadProgress() {
     if (!SBC) return false;
     const u = await uid();
     if (!u) return false;
-    const [a, c, l, fo, f] = await Promise.all([
+    const [a, c, l, fo, f, fv] = await Promise.all([
       SBC.from("user_activities").select("activity_id,status,started_at,completed_at,minutes"),
       SBC.from("user_challenges").select(
         "user_challenge_id,status,started_at,completed_at,paused_ms,stopped_at,challenges(challenge_key,challenge_name)",
@@ -598,8 +617,9 @@ const DB = {
       SBC.from("user_challenge_logs").select("user_challenge_id,source,step_index,minutes,logged_at").order("logged_at"),
       SBC.from("focus_sessions").select("minutes,completed_at"),
       SBC.from("recommendation_feedback").select("activity_id,value"),
+      SBC.from("user_favorites").select("activity_id,place_key,created_at,challenges(challenge_key)").order("created_at"),
     ]);
-    const err = a.error || c.error || l.error || fo.error || f.error;
+    const err = a.error || c.error || l.error || fo.error || f.error || fv.error;
     if (err) {
       console.warn("DB.loadProgress:", err.message);
       return false;
@@ -688,6 +708,20 @@ const DB = {
     S.fb = {};
     f.data.forEach((r) => (S.fb[r.activity_id] = r.value));
     S.dis = [...new Set([...(S.dis || []), ...f.data.filter((r) => r.value == "down").map((r) => r.activity_id)])];
+    /* favorites, oldest first (the favorites list shows the newest on top) */
+    S.saved = [
+      ...new Set(
+        fv.data
+          .map((r) =>
+            r.activity_id
+              ? "a" + r.activity_id
+              : r.challenges
+                ? "c" + r.challenges.challenge_key
+                : "p" + ((PLACES.find((x) => x.id == r.place_key) || {}).n || ""),
+          )
+          .filter((k) => k.length > 1),
+      ),
+    ];
     /* badges follow from the rebuilt progress (no celebration for ones already earned) */
     S.bd = [...new Set([...(S.bd || []), ...BD.filter((b) => b.ok()).map((b) => b.id)])];
     save();
@@ -4934,7 +4968,31 @@ function lateGate() {
     S.step == "main" || (S.step == "gd" && S.tmp.gsel == null) || (S.step == "int" && !(S.tmp.idr && S.tmp.idr.length));
   if (untouched) gate(true);
 }
+/* The app keeps the user's name locally, but the Supabase session is what lets it read and save data.
+   If that session is missing or ends (expired, or signed out elsewhere), send the user back to sign in
+   instead of letting the app silently work on this device only. */
+function sessionGone() {
+  if (!S.user) return;
+  clearInterval(tm);
+  S.sess = null;
+  S.user = null;
+  S.guest = false;
+  S.tmp = { mode: "login" };
+  save();
+  go("auth");
+  toast(MSGE.auth);
+}
+let authWatch = false;
 async function boot() {
+  if (REAL && SBC) {
+    if (!(await uid())) return sessionGone();
+    if (!authWatch) {
+      authWatch = true;
+      SBC.auth.onAuthStateChange((ev) => {
+        if (ev == "SIGNED_OUT") setTimeout(sessionGone, 0);
+      });
+    }
+  }
   const p = loadProfile(S.user.email)
     .catch(() => ({ ok: false }))
     .then((r) => {
