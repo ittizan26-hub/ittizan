@@ -447,33 +447,65 @@ const real = {
 /* ===== DB sync (Phase 2): records activity progress in Supabase when REAL.
    The local state still drives the UI; a failed sync never blocks the user. ===== */
 const DB = {
-  async startActivity(aid) {
-    if (!SBC || !(await uid())) return null;
-    const { data, error } = await SBC.from("user_activities")
-      .insert({ activity_id: aid })
-      .select("user_activity_id")
-      .single();
-    if (error) {
-      console.warn("DB.startActivity:", error.message);
-      return null;
-    }
-    return data.user_activity_id;
+  /* a session row points to a catalog activity (number) or a custom activity (uuid, kind "cu") */
+  _actRef: (aid, cu) => (cu ? { custom_activity_id: aid } : { activity_id: aid }),
+  startActivity(aid, cu) {
+    /* a custom activity's session waits for the activity itself to be saved first */
+    return this._seq(cu ? "cu:" + aid : "act", async () => {
+      if (!SBC || !(await uid())) return null;
+      const { data, error } = await SBC.from("user_activities")
+        .insert(this._actRef(aid, cu))
+        .select("user_activity_id")
+        .single();
+      if (error) {
+        console.warn("DB.startActivity:", error.message);
+        return null;
+      }
+      return data.user_activity_id;
+    });
   },
-  async completeActivity(uaid, aid, m) {
+  async completeActivity(uaid, aid, m, cu) {
     if (!SBC || !(await uid())) return;
     const done = { status: "completed", completed_at: new Date().toISOString(), minutes: m || null };
     const { error } = uaid
       ? await SBC.from("user_activities").update(done).eq("user_activity_id", uaid)
-      : await SBC.from("user_activities").insert({ activity_id: aid, ...done });
+      : await SBC.from("user_activities").insert({ ...this._actRef(aid, cu), ...done });
     if (error) console.warn("DB.completeActivity:", error.message);
   },
   /* stopped before the end: the row stays in_progress and keeps the minutes spent */
-  async partialActivity(uaid, aid, m) {
+  async partialActivity(uaid, aid, m, cu) {
     if (!SBC || !(await uid())) return;
     const { error } = uaid
       ? await SBC.from("user_activities").update({ minutes: m }).eq("user_activity_id", uaid)
-      : await SBC.from("user_activities").insert({ activity_id: aid, minutes: m });
+      : await SBC.from("user_activities").insert({ ...this._actRef(aid, cu), minutes: m });
     if (error) console.warn("DB.partialActivity:", error.message);
+  },
+  /* custom activities ("نشاط من اختياري"): created or edited, and deleted (kept hidden for history) */
+  saveCustom(c) {
+    return this._seq("cu:" + c.id, async () => {
+      if (!SBC || !(await uid())) return;
+      const { error } = await SBC.from("custom_activities").upsert({
+        custom_activity_id: c.id,
+        title: c.title,
+        description: c.desc || null,
+        category: c.cat || "ind",
+        interests: c.ints || [],
+        duration_minutes: c.dur,
+        location_type: (c.loc && c.loc.t) || "none",
+        location_text: (c.loc && c.loc.txt) || null,
+        participation: c.part || "solo",
+      });
+      if (error) console.warn("DB.saveCustom:", error.message);
+    });
+  },
+  deleteCustom(id) {
+    return this._seq("cu:" + id, async () => {
+      if (!SBC || !(await uid())) return;
+      const { error } = await SBC.from("custom_activities")
+        .update({ deleted_at: new Date().toISOString() })
+        .eq("custom_activity_id", id);
+      if (error) console.warn("DB.deleteCustom:", error.message);
+    });
   },
   async addFocus(m) {
     if (!m || m < 1 || !SBC || !(await uid())) return;
@@ -609,8 +641,8 @@ const DB = {
     if (!SBC) return false;
     const u = await uid();
     if (!u) return false;
-    const [a, c, l, fo, f, fv] = await Promise.all([
-      SBC.from("user_activities").select("activity_id,status,started_at,completed_at,minutes"),
+    const [a, c, l, fo, f, fv, cu] = await Promise.all([
+      SBC.from("user_activities").select("activity_id,custom_activity_id,status,started_at,completed_at,minutes"),
       SBC.from("user_challenges").select(
         "user_challenge_id,status,started_at,completed_at,paused_ms,stopped_at,challenges(challenge_key,challenge_name)",
       ),
@@ -618,8 +650,9 @@ const DB = {
       SBC.from("focus_sessions").select("minutes,completed_at"),
       SBC.from("recommendation_feedback").select("activity_id,value"),
       SBC.from("user_favorites").select("activity_id,place_key,created_at,challenges(challenge_key)").order("created_at"),
+      SBC.from("custom_activities").select("*").order("created_at"),
     ]);
-    const err = a.error || c.error || l.error || fo.error || f.error || fv.error;
+    const err = a.error || c.error || l.error || fo.error || f.error || fv.error || cu.error;
     if (err) {
       console.warn("DB.loadProgress:", err.message);
       return false;
@@ -636,8 +669,33 @@ const DB = {
       H = [];
     let mins = 0;
     /* activities */
+    /* custom activities: deleted ones are hidden but still name their past sessions */
+    const CU = {};
+    cu.data.forEach(
+      (r) =>
+        (CU[r.custom_activity_id] = {
+          t: r.title,
+          i: (r.interests && r.interests[0]) || "wellness",
+          cust: {
+            id: r.custom_activity_id,
+            title: r.title,
+            desc: r.description || "",
+            cat: r.category,
+            ints: r.interests || [],
+            i: (r.interests && r.interests[0]) || "wellness",
+            dur: r.duration_minutes,
+            loc: { t: r.location_type, txt: r.location_text || "" },
+            part: r.participation,
+            created: T(r.created_at),
+          },
+          gone: !!r.deleted_at,
+        }),
+    );
+    S.cust = Object.values(CU)
+      .filter((x) => !x.gone)
+      .map((x) => x.cust);
     a.data.forEach((r) => {
-      const x = ACTS.find((q) => q.id == r.activity_id);
+      const x = r.custom_activity_id ? CU[r.custom_activity_id] : ACTS.find((q) => q.id == r.activity_id);
       if (!x) return;
       mins += r.minutes || 0;
       if (r.status == "completed") H.push({ t: x.t, at: T(r.completed_at), type: "activity", i: x.i, min: r.minutes || undefined });
@@ -694,11 +752,6 @@ const DB = {
     });
     /* focus sessions */
     fo.data.forEach((r) => H.push({ t: "جلسة تركيز " + r.minutes + " دقيقة", at: T(r.completed_at), type: "focus" }));
-    /* custom activities are not in the database yet: keep their local history */
-    (S.hist || []).filter((h) => h.k == "cu").forEach((h) => {
-      H.push(h);
-      mins += h.min || 0;
-    });
     H.sort((x, y) => y.at - x.at);
     S.hist = H;
     S.done = H.filter((h) => !h.part && h.type != "session").length;
@@ -2113,6 +2166,11 @@ function exitX() {
   save();
   go("main");
 }
+/* a custom-activity session can be opened from the activity itself or from a scheduled item that points to it */
+const cuOf = (id) => {
+  const z = S.sched.find((x) => x.id == id);
+  return z && z.cuid ? z.cuid : id;
+};
 function startX() {
   let d = null;
   if (!X.nt) {
@@ -2135,9 +2193,9 @@ function startX() {
     S.chJoin.push(X.id);
     DB.joinChallenge(X.id);
   }
-  if (X.kind == "act" && !X.uaid) {
+  if ((X.kind == "act" || X.kind == "cu") && !X.uaid) {
     const xr = X;
-    DB.startActivity(X.id).then((id) => {
+    DB.startActivity(X.kind == "cu" ? cuOf(X.id) : X.id, X.kind == "cu").then((id) => {
       if (!id) return;
       xr.uaid = id;
       if (X === xr) px();
@@ -2213,10 +2271,10 @@ function saveX(next) {
     } else S.hist.unshift({ t: it.t, at: Date.now(), type: "session" });
   } else if (X.full) {
     finish(it.t, "activity", X.src);
-    if (X.kind == "act") DB.completeActivity(X.uaid, X.id, m);
+    if (X.kind == "act" || X.kind == "cu") DB.completeActivity(X.uaid, X.kind == "cu" ? cuOf(X.id) : X.id, m, X.kind == "cu");
   } else {
     S.hist.unshift({ t: it.t, at: Date.now(), type: "activity", part: true, i: it.i, src: X.src });
-    if (X.kind == "act") DB.partialActivity(X.uaid, X.id, m);
+    if (X.kind == "act" || X.kind == "cu") DB.partialActivity(X.uaid, X.kind == "cu" ? cuOf(X.id) : X.id, m, X.kind == "cu");
   }
   S.hist[0].min = m;
   if (X.kind == "cu") {
@@ -2805,7 +2863,7 @@ async function saveSC() {
   z.err = e;
   if (Object.keys(e).length) return rr();
   if (z.kind == "cu") {
-    const id = z.cuid || "u" + Date.now().toString(36),
+    const id = z.cuid || crypto.randomUUID(),
       c = {
         id,
         title: z.title.trim(),
@@ -2821,6 +2879,7 @@ async function saveSC() {
       k = S.cust.findIndex((x) => x.id == id);
     if (k >= 0) S.cust[k] = c;
     else S.cust.push(c);
+    DB.saveCustom(c);
     z.cuid = id;
     z.i = c.i;
     if (z.when == "later") {
@@ -3053,7 +3112,7 @@ function custTab() {
 }
 function askDelCu(id) {
   M(
-    `<h2 style="margin-top:0">حذف هذا النشاط؟</h2><p>تبقى مواعيده المجدولة كما هي.</p><div class="row" style="margin-top:16px"><button class="btn sec" onclick="M()">إلغاء</button><button class="btn dng" onclick="S.cust=S.cust.filter(c=>c.id!='${id}');save();M();toast('تم حذف النشاط');if(X&&X.kind=='cu')exitX();else rr()">حذف</button></div>`,
+    `<h2 style="margin-top:0">حذف هذا النشاط؟</h2><p>تبقى مواعيده المجدولة كما هي.</p><div class="row" style="margin-top:16px"><button class="btn sec" onclick="M()">إلغاء</button><button class="btn dng" onclick="S.cust=S.cust.filter(c=>c.id!='${id}');DB.deleteCustom('${id}');save();M();toast('تم حذف النشاط');if(X&&X.kind=='cu')exitX();else rr()">حذف</button></div>`,
   );
 }
 /* ===== CONTENT MODEL: activities / challenges / places ===== */
