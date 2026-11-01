@@ -352,6 +352,7 @@ const er = (error) => {
   if (status == 403 || status == 422 || /invalid|token/.test(m)) return "invalid";
   return "unknown";
 };
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /* Current signed-in user id, or null when there is no valid session */
 const uid = async () => {
   const { data } = await SBC.auth.getSession();
@@ -613,6 +614,47 @@ const DB = {
       if (error && error.code != "23505") console.warn("DB.setFavorite:", error.message); // 23505: already saved
     });
   },
+  /* scheduled activities: the whole appointment is saved after every change
+     (created, edited, reminder set/snoozed/shown, done, cancelled) */
+  saveSched(z) {
+    return this._seq("sch:" + z.id, async () => {
+      if (!SBC || !(await uid()) || !UUID.test(z.id)) return;
+      if (z.kind == "cu" && this._q["cu:" + z.cuid]) await this._q["cu:" + z.cuid]; // the custom activity is saved first
+      const iso = (t) => (t ? new Date(t).toISOString() : null),
+        r5 = (n) => (n == null || isNaN(n) ? null : Math.round(n * 1e5) / 1e5),
+        cid = z.kind == "ch" || z.kind == "cs" ? await this.challengeId(z.cid) : null;
+      const { error } = await SBC.from("scheduled_activities").upsert({
+        scheduled_id: z.id,
+        item_type: z.kind,
+        activity_id: z.kind == "act" ? +z.aid : null,
+        challenge_id: cid,
+        step_index: z.kind == "cs" ? z.sidx : null,
+        custom_activity_id: z.kind == "cu" && UUID.test(z.cuid || "") ? z.cuid : null,
+        title: z.title,
+        description: z.desc || null,
+        category: CAT[z.cat] ? z.cat : null,
+        interests: z.ints && z.ints.length ? z.ints : z.i ? [z.i] : [],
+        duration_minutes: z.dur,
+        location_type: (z.loc && z.loc.t) || "none",
+        location_text: (z.loc && z.loc.txt) || null,
+        place_key: z.pl || null,
+        place_name: (z.pv && z.pv.n) || null,
+        place_lat: r5(z.pv && z.pv.lat),
+        place_lon: r5(z.pv && z.pv.lon),
+        participation: z.part || "solo",
+        scheduled_at: iso(z.ts),
+        remind_minutes: z.remind == null ? null : z.remind,
+        reminder_fired: !!z.fired,
+        snooze_until: iso(z.snoozeTs),
+        snooze_count: z.snz || 0,
+        status: z.status || "upcoming",
+        actual_minutes: z.actual == null ? null : z.actual,
+        done_at: iso(z.doneAt),
+        created_at: iso(z.created) || undefined,
+      });
+      if (error) console.warn("DB.saveSched:", error.message);
+    });
+  },
   /* states: the mood detected from what the user typed (bored, stress, ...) is recorded in user_states */
   _stIds: null,
   _lastSt: null,
@@ -635,13 +677,12 @@ const DB = {
   /* Load the signed-in user's progress from the database and rebuild everything that is stored there:
      history, achievements count, minutes, streak, badges, challenge progress and ratings.
      - Another user (or a first sign-in on this device): personal local data is reset first.
-     - Same user: things not stored in the database yet (custom activities, schedule)
-       stay as they are, and history entries of custom activities are kept. */
+     - Same user: invitations of scheduled activities (not stored yet) are kept. */
   async loadProgress() {
     if (!SBC) return false;
     const u = await uid();
     if (!u) return false;
-    const [a, c, l, fo, f, fv, cu] = await Promise.all([
+    const [a, c, l, fo, f, fv, cu, sc] = await Promise.all([
       SBC.from("user_activities").select("activity_id,custom_activity_id,status,started_at,completed_at,minutes"),
       SBC.from("user_challenges").select(
         "user_challenge_id,status,started_at,completed_at,paused_ms,stopped_at,challenges(challenge_key,challenge_name)",
@@ -651,8 +692,9 @@ const DB = {
       SBC.from("recommendation_feedback").select("activity_id,value"),
       SBC.from("user_favorites").select("activity_id,place_key,created_at,challenges(challenge_key)").order("created_at"),
       SBC.from("custom_activities").select("*").order("created_at"),
+      SBC.from("scheduled_activities").select("*,challenges(challenge_key)").order("scheduled_at"),
     ]);
-    const err = a.error || c.error || l.error || fo.error || f.error || fv.error || cu.error;
+    const err = a.error || c.error || l.error || fo.error || f.error || fv.error || cu.error || sc.error;
     if (err) {
       console.warn("DB.loadProgress:", err.message);
       return false;
@@ -761,6 +803,40 @@ const DB = {
     S.fb = {};
     f.data.forEach((r) => (S.fb[r.activity_id] = r.value));
     S.dis = [...new Set([...(S.dis || []), ...f.data.filter((r) => r.value == "down").map((r) => r.activity_id)])];
+    /* scheduled activities (invitations are not stored yet: they stay local) */
+    const oldSch = Object.fromEntries((S.sched || []).map((z) => [z.id, z]));
+    S.sched = sc.data.map((r) => {
+      const o = oldSch[r.scheduled_id] || {};
+      return {
+        id: r.scheduled_id,
+        kind: r.item_type,
+        aid: r.activity_id || undefined,
+        cid: r.challenges ? r.challenges.challenge_key : undefined,
+        sidx: r.step_index == null ? undefined : r.step_index,
+        cuid: r.custom_activity_id || undefined,
+        title: r.title,
+        desc: r.description || "",
+        i: (r.interests && r.interests[0]) || "wellness",
+        cat: r.category || undefined,
+        ints: r.interests || [],
+        dur: r.duration_minutes,
+        loc: { t: r.location_type, txt: r.location_text || "" },
+        ts: T(r.scheduled_at),
+        remind: r.remind_minutes,
+        remNote: o.remNote || "",
+        part: r.participation,
+        pl: r.place_key || null,
+        pv: r.place_name ? { n: r.place_name, lat: Number(r.place_lat), lon: Number(r.place_lon) } : null,
+        status: r.status,
+        invites: o.invites || [],
+        fired: r.reminder_fired,
+        ...(r.snooze_until ? { snoozeTs: T(r.snooze_until) } : {}),
+        ...(r.snooze_count ? { snz: r.snooze_count } : {}),
+        ...(r.actual_minutes != null ? { actual: r.actual_minutes } : {}),
+        ...(r.done_at ? { doneAt: T(r.done_at) } : {}),
+        created: T(r.created_at),
+      };
+    });
     /* favorites, oldest first (the favorites list shows the newest on top) */
     S.saved = [
       ...new Set(
@@ -2292,6 +2368,7 @@ function saveX(next) {
       z.status = "done";
       z.actual = m;
       z.doneAt = Date.now();
+      DB.saveSched(z);
     }
   }
   const k = X.kind;
@@ -2540,6 +2617,7 @@ function remSnooze(id) {
   if (!z) return;
   z.snz = (z.snz || 0) + 1;
   z.snoozeTs = Date.now() + 15 * 6e4;
+  DB.saveSched(z);
   save();
   M();
   toast("سنذكّرك بعد 15 دقيقة");
@@ -2549,6 +2627,7 @@ function remOff(id) {
   if (!z) return;
   z.remind = null;
   z.snoozeTs = 0;
+  DB.saveSched(z);
   save();
   M();
   toast("أوقفنا التذكير لهذا الموعد");
@@ -2564,6 +2643,7 @@ function remTick() {
       z.fired = true;
       z.snoozeTs = 0;
       ch = 1;
+      DB.saveSched(z);
       remShow(z);
     }
   });
@@ -2899,7 +2979,7 @@ async function saveSC() {
     if (rs != "ok") rem = null;
   }
   const it = {
-    id: z.editId || "s" + Date.now().toString(36),
+    id: z.editId || crypto.randomUUID(),
     cuid: z.cuid,
     kind: z.kind,
     aid: z.aid,
@@ -2932,6 +3012,7 @@ async function saveSC() {
     const k = S.sched.findIndex((x) => x.id == z.editId);
     if (k >= 0) S.sched[k] = it;
   } else S.sched.push(it);
+  DB.saveSched(it);
   save();
   SVID = it.id;
   Z = null;
@@ -3022,6 +3103,7 @@ async function setRem(id, v) {
           ? "لم يُمنح إذن الإشعارات، فلم يُفعَّل التذكير."
           : "المتصفح لا يدعم الإشعارات، فلم يُفعَّل التذكير.";
       z.remind = null;
+      DB.saveSched(z);
       save();
       return rr();
     }
@@ -3029,6 +3111,7 @@ async function setRem(id, v) {
   z.remind = v;
   z.fired = false;
   z.remNote = "";
+  DB.saveSched(z);
   save();
   rr();
   toast(v === null ? "تم إيقاف التذكير" : "تم ضبط التذكير");
@@ -3042,6 +3125,7 @@ function doCancel(id) {
   const z = S.sched.find((x) => x.id == id);
   if (z) {
     z.status = "cancelled";
+    DB.saveSched(z);
     save();
   }
   M();
