@@ -655,6 +655,20 @@ const DB = {
       if (error) console.warn("DB.saveSched:", error.message);
     });
   },
+  /* invitations: a row per shared link; the invitee answers through the public invitation page */
+  createInvite(z, id) {
+    return this._seq("sch:" + z.id, async () => {
+      if (!SBC || !(await uid())) return false;
+      const { error } = await SBC.from("invitations").insert({ invitation_id: id, scheduled_id: z.id });
+      if (error) console.warn("DB.createInvite:", error.message);
+      return !error;
+    });
+  },
+  async cancelInvite(id) {
+    if (!SBC || !(await uid())) return;
+    const { error } = await SBC.from("invitations").update({ status: "cancelled" }).eq("invitation_id", id);
+    if (error) console.warn("DB.cancelInvite:", error.message);
+  },
   /* states: the mood detected from what the user typed (bored, stress, ...) is recorded in user_states */
   _stIds: null,
   _lastSt: null,
@@ -677,12 +691,12 @@ const DB = {
   /* Load the signed-in user's progress from the database and rebuild everything that is stored there:
      history, achievements count, minutes, streak, badges, challenge progress and ratings.
      - Another user (or a first sign-in on this device): personal local data is reset first.
-     - Same user: invitations of scheduled activities (not stored yet) are kept. */
+     - Same user: local notes (like a reminder-permission note) are kept. */
   async loadProgress() {
     if (!SBC) return false;
     const u = await uid();
     if (!u) return false;
-    const [a, c, l, fo, f, fv, cu, sc] = await Promise.all([
+    const [a, c, l, fo, f, fv, cu, sc, iv] = await Promise.all([
       SBC.from("user_activities").select("activity_id,custom_activity_id,status,started_at,completed_at,minutes"),
       SBC.from("user_challenges").select(
         "user_challenge_id,status,started_at,completed_at,paused_ms,stopped_at,challenges(challenge_key,challenge_name)",
@@ -693,8 +707,9 @@ const DB = {
       SBC.from("user_favorites").select("activity_id,place_key,created_at,challenges(challenge_key)").order("created_at"),
       SBC.from("custom_activities").select("*").order("created_at"),
       SBC.from("scheduled_activities").select("*,challenges(challenge_key)").order("scheduled_at"),
+      SBC.from("invitations").select("invitation_id,scheduled_id,status,invitee_name,responded_at,created_at").order("created_at"),
     ]);
-    const err = a.error || c.error || l.error || fo.error || f.error || fv.error || cu.error || sc.error;
+    const err = a.error || c.error || l.error || fo.error || f.error || fv.error || cu.error || sc.error || iv.error;
     if (err) {
       console.warn("DB.loadProgress:", err.message);
       return false;
@@ -803,8 +818,18 @@ const DB = {
     S.fb = {};
     f.data.forEach((r) => (S.fb[r.activity_id] = r.value));
     S.dis = [...new Set([...(S.dis || []), ...f.data.filter((r) => r.value == "down").map((r) => r.activity_id)])];
-    /* scheduled activities (invitations are not stored yet: they stay local) */
-    const oldSch = Object.fromEntries((S.sched || []).map((z) => [z.id, z]));
+    /* scheduled activities and their invitations */
+    const oldSch = Object.fromEntries((S.sched || []).map((z) => [z.id, z])),
+      invOf = (id) =>
+        iv.data
+          .filter((v) => v.scheduled_id == id)
+          .map((v) => ({
+            id: v.invitation_id,
+            at: T(v.created_at),
+            status: v.status,
+            name: v.invitee_name || "",
+            ...(v.responded_at ? { rat: T(v.responded_at) } : {}),
+          }));
     S.sched = sc.data.map((r) => {
       const o = oldSch[r.scheduled_id] || {};
       return {
@@ -828,7 +853,7 @@ const DB = {
         pl: r.place_key || null,
         pv: r.place_name ? { n: r.place_name, lat: Number(r.place_lat), lon: Number(r.place_lon) } : null,
         status: r.status,
-        invites: o.invites || [],
+        invites: invOf(r.scheduled_id),
         fired: r.reminder_fired,
         ...(r.snooze_until ? { snoozeTs: T(r.snooze_until) } : {}),
         ...(r.snooze_count ? { snz: r.snooze_count } : {}),
@@ -3030,17 +3055,22 @@ function infoCard(z) {
 function invBox(z) {
   if (z.part != "group") return "";
   const L = z.invites || [];
-  return `<h2>الدعوات</h2><div class="card">${L.length ? L.map((v) => `<div class="row sp" style="padding:4px 0"><p style="margin:0;color:var(--tx)">دعوة مُشارَكة</p><span class="tag" style="flex:none">${v.status == "cancelled" ? "ملغاة" : "بانتظار الرد"}</span>${v.status == "pending" ? `<button class="btn gh sm" style="flex:none" onclick="cancelInv('${z.id}','${v.id}')">إلغاء</button>` : ""}</div>`).join("") : '<p style="margin:0">لم تشارك أي دعوة بعد.</p>'}<p style="margin:16px 0;font-size:calc(14px*var(--ts,1))">قبول الدعوة أو الاعتذار لا يُسجَّل في هذه النسخة، فكل دعوة تبقى "بانتظار الرد" حتى يُربط الخادم وصفحة الدعوة.</p><button class="btn sec" onclick="shareInv('${z.id}')">مشاركة الدعوة</button></div>`;
+  const ST = { pending: "بانتظار الرد", accepted: "قبِل الدعوة", declined: "اعتذر", cancelled: "ملغاة" };
+  return `<h2>الدعوات</h2><div class="card">${L.length ? L.map((v) => `<div class="row sp" style="padding:4px 0"><p style="margin:0;color:var(--tx)">${v.name ? esc(v.name) : "دعوة مُشارَكة"}</p><span class="tag" style="flex:none">${ST[v.status] || ST.pending}</span>${v.status == "pending" || v.status == "accepted" ? `<button class="btn gh sm" style="flex:none" onclick="cancelInv('${z.id}','${v.id}')">إلغاء</button>` : ""}</div>`).join("") : '<p style="margin:0">لم تشارك أي دعوة بعد.</p>'}<p style="margin:16px 0;font-size:calc(14px*var(--ts,1))">كل دعوة لها رابط خاص. يفتحه المدعو بدون حساب ويقبل أو يعتذر، ويظهر رده هنا.</p><button class="btn sec" onclick="shareInv('${z.id}')">مشاركة الدعوة</button>${L.length ? `<button class="btn gh" style="margin-top:8px" onclick="refreshInv()">تحديث الردود</button>` : ""}</div>`;
 }
 async function shareInv(id) {
   const z = S.sched.find((x) => x.id == id);
   if (!z) return;
+  const iid = crypto.randomUUID(),
+    link = location.origin + location.pathname + "?invite=" + iid;
   const t =
     "دعوة إلى نشاط في اتزان\n" +
     z.title +
     "\n" +
     fDT(z.ts) +
-    (z.loc && z.loc.t == "other" && z.loc.txt ? "\nالمكان: " + z.loc.txt : "");
+    (z.loc && z.loc.t == "other" && z.loc.txt ? "\nالمكان: " + z.loc.txt : "") +
+    "\nللرد على الدعوة: " +
+    link;
   try {
     if (navigator.share) await navigator.share({ title: z.title, text: t });
     else {
@@ -3051,17 +3081,23 @@ async function shareInv(id) {
     if (e && e.name == "AbortError") return;
     return toast("تعذّرت المشاركة");
   }
-  const l = (z.invites || []).slice(-1)[0];
-  if (l && Date.now() - l.at < 5000) return;
-  z.invites = (z.invites || []).concat([{ id: "i" + Date.now().toString(36), at: Date.now(), status: "pending" }]);
+  z.invites = (z.invites || []).concat([{ id: iid, at: Date.now(), status: "pending", name: "" }]);
   save();
   rr();
+  if (REAL && !(await DB.createInvite(z, iid))) toast("تعذّر حفظ الدعوة، شاركها مرة ثانية");
+}
+async function refreshInv() {
+  if (await DB.loadProgress()) {
+    rr();
+    toast("تم تحديث الردود");
+  } else toast(MSGE.net || "تعذّر الاتصال");
 }
 function cancelInv(id, iid) {
   const z = S.sched.find((x) => x.id == id),
     v = z && (z.invites || []).find((q) => q.id == iid);
   if (v) {
     v.status = "cancelled";
+    DB.cancelInvite(iid);
     save();
     rr();
   }
@@ -5751,7 +5787,64 @@ function applyT() {
   );
 }
 const V = [home, activities, profile];
+/* ===== Public invitation page (?invite=<id>): opened by the invitee, no account needed.
+   It reads and answers one invitation through two database functions (get_invitation / respond_invitation). ===== */
+const INVQ = new URLSearchParams(location.search).get("invite");
+let INV = INVQ ? { id: INVQ, st: "load", name: "" } : null;
+async function invLoad() {
+  if (!UUID.test(INV.id)) return ((INV.st = "gone"), render());
+  if (!SBC) return ((INV.st = "err"), render());
+  const { data, error } = await SBC.rpc("get_invitation", { p_invitation_id: INV.id });
+  INV.st = error ? "err" : data ? "ok" : "gone";
+  INV.d = data;
+  if (data && data.invitee_name && !INV.name) INV.name = data.invitee_name;
+  render();
+}
+async function invAnswer(v) {
+  if (INV.busy) return;
+  INV.busy = true;
+  render();
+  const { data, error } = await SBC.rpc("respond_invitation", { p_invitation_id: INV.id, p_response: v, p_name: INV.name });
+  INV.busy = false;
+  if (error || !data) {
+    INV.msg = "تعذّر إرسال ردك، حاول مرة ثانية.";
+    return render();
+  }
+  INV.d = data;
+  INV.msg = data.status == v ? "" : "ما قدرنا نسجّل ردك، الدعوة ما عادت متاحة.";
+  render();
+}
+function invPage() {
+  applyT();
+  const v = $("#view");
+  $("#navwrap").innerHTML = "";
+  document.body.dataset.main = "";
+  const head = (t, p) =>
+    `<div class="logo" style="margin:40px auto 16px">${STAR}</div><h1 style="text-align:center">${t}</h1>${p ? `<p style="text-align:center">${p}</p>` : ""}`,
+    home = `<a class="btn gh" style="margin-top:24px" href="${location.pathname}">تعرّف على اتزان</a>`;
+  if (INV.st == "load") return (v.innerHTML = `<div class="scr fade">${head("جارٍ فتح الدعوة...")}</div>`);
+  if (INV.st != "ok")
+    return (v.innerHTML = `<div class="scr fade">${head(
+      INV.st == "gone" ? "الدعوة غير موجودة" : "تعذّر فتح الدعوة",
+      INV.st == "gone" ? "تأكد من الرابط، أو اطلب من صاحب الدعوة يرسلها لك من جديد." : "تحقق من الإنترنت وحاول مرة ثانية.",
+    )}${INV.st == "err" ? `<button class="btn" onclick="INV.st='load';render();invLoad()">إعادة المحاولة</button>` : ""}${home}</div>`);
+  const d = INV.d,
+    when = fDT(Date.parse(d.scheduled_at)),
+    place = d.place_name || (d.location_type == "other" && d.location_text) || (d.location_type == "near" ? "قريب من صاحب الدعوة" + (d.location_text ? " (" + d.location_text + ")" : "") : ""),
+    done = { accepted: "سجّلنا قبولك، نشوفك هناك!", declined: "سجّلنا اعتذارك، وشكرًا على ردك." }[d.status];
+  const info = `<div class="card" style="margin-top:16px"><h3>${esc(d.title)}</h3>${d.description ? `<p style="margin:4px 0 0">${esc(d.description)}</p>` : ""}<p style="margin:16px 0 0;color:var(--tx)">${ic("clock")}${when}</p><p style="margin:8px 0 0;color:var(--tx)">${d.duration_minutes} دقيقة</p>${place ? `<p style="margin:8px 0 0;color:var(--tx)">${ic("pin")}${esc(place)}</p>` : ""}</div>`;
+  let act;
+  if (d.status == "cancelled") act = `<div class="card" role="status"><p style="margin:0">ألغى صاحب الدعوة هذه الدعوة.</p></div>`;
+  else if (!d.open) act = `<div class="card" role="status"><p style="margin:0">انتهى موعد هذا النشاط، فما عاد ممكن الرد على الدعوة.</p></div>`;
+  else
+    act = `${done ? `<div class="card" role="status"><p style="margin:0;font-weight:700">${done}</p><p style="margin:8px 0 0">تقدر تغيّر ردك قبل الموعد.</p></div>` : ""}
+<label class="lb" for="ivn">اسمك (اختياري)</label><input id="ivn" maxlength="40" autocomplete="name" placeholder="عشان يعرف صاحب الدعوة مين رد" value="${esc(INV.name)}" oninput="INV.name=this.value">
+${INV.msg ? `<p role="alert" class="er">${INV.msg}</p>` : ""}
+<div class="xf"><button class="btn" ${INV.busy ? "disabled" : ""} onclick="invAnswer('accepted')">${d.status == "accepted" ? "قبلت الدعوة ✓" : "أقبل الدعوة"}</button><button class="btn sec" style="margin-top:8px" ${INV.busy ? "disabled" : ""} onclick="invAnswer('declined')">${d.status == "declined" ? "اعتذرت ✓" : "أعتذر"}</button></div>`;
+  v.innerHTML = `<div class="scr fade xsc">${head("دعوة من " + esc(d.inviter_name || "صديق"), "لنشاط بعيد عن الشاشات في تطبيق اتزان")}${info}${act}${home}</div>`;
+}
 function render() {
+  if (INV) return invPage();
   applyT();
   document.body.dataset.main = S.step == "main" ? "1" : "";
   document.body.dataset.sec = secOf();
@@ -5810,3 +5903,4 @@ render = function () {
   enh();
 };
 render();
+if (INV) invLoad();
