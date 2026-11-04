@@ -416,12 +416,17 @@ const real = {
   async getProfile(em) {
     const id = await uid();
     if (!id) return { ok: false, e: "auth" };
-    const { data: row, error } = await SBC.from("profiles").select("gender,interests").eq("id", id).maybeSingle();
+    const { data: row, error } = await SBC.from("profiles").select("gender,interests,phone,marketing_consent").eq("id", id).maybeSingle();
     if (error) return { ok: false, e: er(error) };
     return {
       ok: true,
       p: row
-        ? { gender: row.gender == null ? null : row.gender == "none" ? "" : row.gender, interests: row.interests || [] }
+        ? {
+            gender: row.gender == null ? null : row.gender == "none" ? "" : row.gender,
+            interests: row.interests || [],
+            phone: row.phone || "",
+            mkt: !!row.marketing_consent,
+          }
         : null,
     };
   },
@@ -431,6 +436,8 @@ const real = {
     const b = {};
     if ("gender" in patch) b.gender = patch.gender === "" ? "none" : patch.gender;
     if ("interests" in patch) b.interests = patch.interests;
+    if ("phone" in patch) b.phone = patch.phone || null;
+    if ("mkt" in patch) b.marketing_consent = !!patch.mkt;
     const { data, error } = await SBC.from("profiles").update(b).eq("id", id).select("id");
     if (error) return { ok: false, e: er(error) };
     return data && data.length ? { ok: true } : { ok: false, e: "unknown" };
@@ -716,7 +723,7 @@ const DB = {
     }
     const fresh = S.puid !== u;
     if (fresh) {
-      ["saved", "done", "chDone", "chJoin", "hist", "streak", "cust", "cs", "ch2", "fb", "sched", "cp", "mins", "xs", "dis", "sdis", "bd"].forEach(
+      ["saved", "done", "chDone", "chJoin", "hist", "streak", "cust", "cs", "ch2", "fb", "sched", "cp", "mins", "xs", "dis", "sdis", "bd", "phAsked"].forEach(
         (k) => (S[k] = structuredClone(D[k])),
       );
       S.puid = u;
@@ -1206,6 +1213,72 @@ async function doNP() {
   toast("تم تحديث كلمة المرور، سجّل دخولك");
   go("auth");
 }
+/* ===== contact details & marketing consent (optional) =====
+   Saudi Personal Data Protection Law: the phone number is optional, and the association may contact the user
+   about its news and offers only if they turn consent on; they can turn it off any time from "edit profile". */
+const normPhone = (v) => {
+  const d = String(v || "")
+    .replace(/[٠-٩]/g, (c) => "٠١٢٣٤٥٦٧٨٩".indexOf(c))
+    .replace(/[^\d+]/g, "");
+  const m = d.match(/^(?:\+966|00966|966|0)?(5\d{8})$/);
+  return m ? "+966" + m[1] : null;
+};
+const showPhone = (p) => (p ? "0" + p.slice(4) : "");
+const mktBox = (on) =>
+  `<label class="card row" style="gap:12px;align-items:flex-start;margin-top:16px;cursor:pointer"><input type="checkbox" style="width:22px;height:22px;flex:none;margin-top:2px" ${on ? "checked" : ""} onchange="S.tmp.cmkt=this.checked"><span><b style="display:block">أوافق على استلام أخبار وعروض الجمعية</b><span style="font-size:calc(14px*var(--ts,1))">على بريدي${S.tmp.cph != null ? (S.tmp.cph ? " وجوالي" : "") : S.phone ? " وجوالي" : ""}. اختياري، وتقدر تلغيه بأي وقت من تعديل الملف الشخصي.</span></span></label>`;
+function phview() {
+  const ph = S.tmp.cph != null ? S.tmp.cph : showPhone(S.phone),
+    mk = S.tmp.cmkt != null ? S.tmp.cmkt : S.mkt,
+    b = S.tmp.cbusy;
+  return `<div class="scr fade xsc"><h1>خلّك على تواصل</h1><p>أضف رقم جوالك لو حاب تعرف عن فعاليات وبرامج جمعية الوفاء. هذي الخطوة اختيارية.</p>
+<label class="lb" for="cph">رقم الجوال (اختياري)</label><input id="cph" type="tel" inputmode="tel" dir="ltr" maxlength="16" autocomplete="tel" placeholder="05XXXXXXXX" value="${esc(ph)}" oninput="S.tmp.cph=this.value;S.tmp.cerr=''">${S.tmp.cerr ? `<p role="alert" class="er">${S.tmp.cerr}</p>` : ""}
+${mktBox(mk)}
+<div class="xf"><button class="btn" ${b ? "disabled" : ""} onclick="saveContact(true)">${b ? "جارٍ الحفظ..." : "حفظ"}</button><button class="btn gh" style="margin-top:8px" ${b ? "disabled" : ""} onclick="skipContact()">لاحقاً</button></div></div>`;
+}
+/* validates and saves the phone number and consent; returns true when saved (or nothing changed) */
+async function saveContact(fromStep) {
+  const raw = S.tmp.cph != null ? S.tmp.cph.trim() : showPhone(S.phone),
+    phone = raw ? normPhone(raw) : "",
+    mkt = S.tmp.cmkt != null ? S.tmp.cmkt : S.mkt;
+  if (phone === null) {
+    S.tmp.cerr = "اكتب رقم جوال سعودي صحيح، مثل 05XXXXXXXX.";
+    rr();
+    return false;
+  }
+  if (phone != S.phone || mkt != S.mkt) {
+    S.tmp.cbusy = true;
+    rr();
+    let r;
+    try {
+      r = await AUTH.saveProfile(S.user.email, { phone, mkt });
+    } catch (x) {
+      r = { ok: false, e: "net" };
+    }
+    S.tmp.cbusy = false;
+    if (!r.ok) {
+      S.tmp.cerr = (MSGE[r.e] || MSGE.unknown) + " لم يتم حفظ بيانات التواصل.";
+      rr();
+      return false;
+    }
+    S.phone = phone;
+    S.mkt = mkt;
+  }
+  S.tmp.cph = S.tmp.cmkt = null;
+  S.tmp.cerr = "";
+  if (fromStep) {
+    S.phAsked = 1;
+    save();
+    gate(true);
+  }
+  return true;
+}
+function skipContact() {
+  S.tmp.cph = S.tmp.cmkt = null;
+  S.tmp.cerr = "";
+  S.phAsked = 1;
+  save();
+  gate(true);
+}
 /* ===== edit profile (name) ===== */
 function epview() {
   if (!S.user) return "";
@@ -1213,6 +1286,7 @@ function epview() {
     b = S.tmp.ebusy,
     v = S.tmp.en != null ? S.tmp.en : S.user.name;
   return `<div class="scr fade"><h1>تعديل الملف الشخصي</h1><p>غيّر اسمك الظاهر في التطبيق، واهتماماتك تبقى كما هي.</p><div style="margin-top:24px"><label for="en" style="font-weight:600">الاسم</label><input id="en" maxlength="40" autocomplete="name" value="${esc(v)}" oninput="S.tmp.en=this.value;S.tmp.eerr=''" style="margin-top:8px"></div>${e ? `<p role="alert" class="er">${e}</p>` : ""}
+${REAL ? `<label class="lb" for="cph">رقم الجوال (اختياري)</label><input id="cph" type="tel" inputmode="tel" dir="ltr" maxlength="16" autocomplete="tel" placeholder="05XXXXXXXX" value="${esc(S.tmp.cph != null ? S.tmp.cph : showPhone(S.phone))}" oninput="S.tmp.cph=this.value;S.tmp.cerr=''">${S.tmp.cerr ? `<p role="alert" class="er">${S.tmp.cerr}</p>` : ""}${mktBox(S.tmp.cmkt != null ? S.tmp.cmkt : S.mkt)}` : ""}
 <span class="lb">صياغة الرسائل (اختياري)</span><div>${[
     ["f", "مؤنث"],
     ["m", "مذكر"],
@@ -1233,9 +1307,11 @@ async function saveEP() {
     S.tmp.eerr = "الاسم طويل جداً، الحد الأقصى 40 حرفاً.";
     return rr();
   }
+  if (REAL && !(await saveContact(false))) return;
   if (n == S.user.name) {
     S.tmp.en = null;
     S.tab = 2;
+    toast("تم حفظ التغييرات");
     return go("main");
   }
   S.tmp.ebusy = true;
@@ -5086,6 +5162,7 @@ function gate(home) {
     return go("gd");
   }
   if (!h.i) return go("int");
+  if (REAL && !S.phone && !S.phAsked) return go("ph");
   if (home) S.tab = 0;
   go("main");
 }
@@ -5114,6 +5191,8 @@ async function loadProfile(em) {
   }
   S.gd = p && p.gender !== undefined ? p.gender : null;
   S.interests = p && p.interests ? p.interests.slice() : [];
+  S.phone = (p && p.phone) || "";
+  S.mkt = !!(p && p.mkt);
   S.pe = em;
   S.legacy = 0;
   save();
@@ -5893,6 +5972,7 @@ function render() {
       sd: sdview,
       sl: slview,
       sv: svview,
+      ph: phview,
     }[S.step]();
   }
   const s = v.querySelector(".scr");
