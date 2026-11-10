@@ -1,0 +1,29 @@
+flowchart LR
+  U["«actor»<br/><b>User</b>"]
+  I["«actor»<br/><b>Invitee</b>"]
+  subgraph HOST["«subsystem» Netlify"]
+    APP["«component»<br/><b>Ittizan Web App</b>"]
+    INV["«component»<br/><b>Invitation Page</b>"]
+  end
+  subgraph SB["«subsystem» Supabase"]
+    AUTH["«component»<br/><b>Authentication</b>"]
+    REST["«component»<br/><b>REST API</b>"]
+    EF["«component»<br/><b>Edge Function</b><br/>delete-account"]
+    FN["«component»<br/><b>Database Functions</b><br/>get_invitation / respond_invitation"]
+    DB[("«database»<br/><b>PostgreSQL</b>")]
+  end
+  SMTP["«external system»<br/><b>Gmail SMTP</b>"]
+  OSM["«external system»<br/><b>OpenStreetMap</b>"]
+
+  U --> APP
+  APP -- "Sign up / Login / OTP" --> AUTH
+  AUTH -- "OTP email" --> SMTP
+  APP -- "Data requests (RLS)" --> REST
+  APP -- "Delete account" --> EF
+  I --> INV
+  INV -- "View / Respond" --> FN
+  AUTH --> DB
+  REST --> DB
+  EF --> DB
+  FN --> DB
+  APP -- "Discover Nearby<br/>(approximate location)" --> OSM
