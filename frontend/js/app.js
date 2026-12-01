@@ -1775,14 +1775,17 @@ function doneA() {
   render();
   cel();
 }
-function cel() {
-  const nb = BD.find((b) => b.ok() && !S.bd.includes(b.id));
-  if (nb) {
-    S.bd.push(nb.id);
+/* One action can earn several badges at once (a first focus session is also a first activity):
+   all of them are shown together, the one about this action (pref) first. */
+function cel(pref) {
+  const nbs = BD.filter((b) => b.ok() && !S.bd.includes(b.id)).sort((a, b) => (b.id == pref) - (a.id == pref)),
+    nb = nbs[0];
+  if (nbs.length) {
+    S.bd.push(...nbs.map((b) => b.id));
     save();
   }
   M(
-    `<div style="text-align:center"><div class="eb" style="background:var(--a);box-shadow:0 0 0 10px rgba(126,66,152,.4)">${ic(nb ? nb.i : "sparkles")}</div><h2 style="margin:0 0 6px">${nb ? "شارة جديدة: " + nb.t : "أحسنت!"}</h2><p>${PR[S.done % PR.length]}</p><p>أنجزت ${S.done} لين الحين.</p><br><button class="btn" onclick="M()">كمّل</button></div>`,
+    `<div style="text-align:center"><div class="eb" style="background:var(--a);box-shadow:0 0 0 10px rgba(126,66,152,.4)">${ic(nb ? nb.i : "sparkles")}</div><h2 style="margin:0 0 6px">${nbs.length > 1 ? "شارات جديدة: " + nbs.map((b) => b.t).join(" و") : nb ? "شارة جديدة: " + nb.t : "أحسنت!"}</h2><p>${PR[S.done % PR.length]}</p><p>أنجزت ${S.done} لين الحين.</p><br><button class="btn" onclick="M()">كمّل</button></div>`,
   );
 }
 function sug() {
@@ -2115,7 +2118,7 @@ function doneF() {
   finish("جلسة تركيز " + F.dur + " دقيقة", "focus");
   DB.addFocus(F.dur);
   render();
-  cel();
+  cel("b7");
 }
 function endF() {
   ftick();
@@ -2131,6 +2134,7 @@ function endF() {
   }
   F.rec = F.el >= 300;
   render();
+  if (F.rec && BD.some((b) => b.ok() && !S.bd.includes(b.id))) cel("b7");
 }
 function fview() {
   if (!F) return "";
