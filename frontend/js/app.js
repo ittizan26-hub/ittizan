@@ -5511,6 +5511,8 @@ async function intSave() {
     return rr();
   }
   S.interests = d;
+  S.rj = 0;
+  pick(); // the home suggestion and its alternatives follow the new interests
   S.pe = S.user.email;
   S.tmp.idr = null;
   S.tmp.onb = 0;
