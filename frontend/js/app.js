@@ -4746,8 +4746,8 @@ ${st == "done" ? `<h2>ملخص الإنجاز</h2><div class="card" role="status
 ${st == "active" ? `<div class="row" style="margin-top:8px"><button class="btn gh" onclick="chPause('${c.id}')">إيقاف مؤقت</button><button class="btn gh" onclick="chAskLeave('${c.id}')">ترك التحدي</button></div>` : st == "paused" ? `<button class="btn gh" style="margin-top:8px" onclick="chAskLeave('${c.id}')">ترك التحدي</button>` : ""}</div></div>`;
 }
 
-/* ===== LIVE PLACES (OpenStreetMap via Overpass + Nominatim). Real, community-maintained data; hours/prices only if tagged; no routing, so no travel time ===== */
-/* Place-type facility registry. Each filter = AND of tag conditions [key, values|true, mode]. The SAME data builds the Overpass query and re-verifies every returned element (osmMatch), so a place is only shown if its own tags support the type. cf:'tag' = tag directly names the facility; cf:'cat' = category only, shown as unconfirmed. */
+/* ===== LIVE PLACES (OpenStreetMap via Nominatim). Real, community-maintained data; hours/prices only if tagged; no routing, so no travel time ===== */
+/* Place-type facility registry. Each filter = AND of tag conditions [key, values|true, mode]. The SAME data picks the Nominatim search categories and re-verifies every returned element (osmMatch), so a place is only shown if its own tags support the type. cf:'tag' = tag directly names the facility; cf:'cat' = category only, shown as unconfirmed. */
 const PF = {
   pl1: [
     { c: [["craft", ["pottery", "ceramics"]]], fac: "ورشة فخار أو سيراميك" },
@@ -4966,9 +4966,9 @@ const geo = () =>
       { timeout: 12000, maximumAge: 6e5 },
     );
   });
-/* "Discover nearby" calls OpenStreetMap directly from the user's device with an approximate
-   location (rounded to about 1 km), because the public OSM servers reject requests from the
-   Supabase cloud (tested 2026-10-27). The location is not stored anywhere. */
+/* "Discover nearby" calls OpenStreetMap (Nominatim) directly from the user's device with an
+   approximate location (rounded to about 1 km), because the public OSM servers reject requests
+   from the Supabase cloud (tested 2026-10-27). The location is not stored anywhere. */
 async function geocode(q) {
   const r = await fetch(
     "https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=ar&q=" + encodeURIComponent(q),
@@ -4978,47 +4978,77 @@ async function geocode(q) {
   if (!j.length) throw { code: "noarea" };
   return { lat: +j[0].lat, lon: +j[0].lon };
 }
-function parseOSM(j, lat, lon, p) {
-  const seen = new Set(),
-    out = [];
-  ((j && j.elements) || []).forEach((e) => {
-    const t = e.tags || {},
-      n = t["name:ar"] || t.name,
-      la = e.lat != null ? e.lat : e.center && e.center.lat,
-      lo = e.lon != null ? e.lon : e.center && e.center.lon;
-    if (!n || la == null || lo == null || seen.has(n)) return;
-    const m = p ? osmMatch(p.id, t) : { fac: "", cf: "tag" };
-    if (!m) return;
-    seen.add(n);
-    out.push({
-      n,
-      lat: la,
-      lon: lo,
-      km: hav(lat, lon, la, lo),
-      hours: t.opening_hours || "",
-      addr: [t["addr:street"], t["addr:suburb"] || t["addr:neighbourhood"], t["addr:city"]].filter(Boolean).join("، "),
-      fee: t.fee || "",
-      web: t.website || "",
-      fac: m.fac,
-      cf: m.cf,
+/* Nearby places come from Nominatim (OpenStreetMap's search), not Overpass: in Dec 2026 every
+   public Overpass server we tried was unreachable from Saudi networks (Wi-Fi and mobile data),
+   while Nominatim works. Each place type's filters (PF) give the OSM categories to search,
+   e.g. [leisure=park]; every result is still checked with osmMatch on its own tags.
+   Nominatim allows about one request a second, so queries run one after another (at most 5). */
+const NOM_CLASSES = ["amenity", "leisure", "tourism", "shop", "craft", "natural", "man_made", "highway", "route"];
+const NOM_HOSTS = { sport: ["leisure=pitch", "leisure=sports_centre"] }; // sport is not a search category
+function nomQueries(pid) {
+  const out = [];
+  (PF[pid] || [])
+    .slice()
+    .sort((a, b) => ((a.cf || "tag") == "tag" ? 0 : 1) - ((b.cf || "tag") == "tag" ? 0 : 1))
+    .forEach((f) => {
+      const [k, v, m] = f.c[0];
+      if (m || !Array.isArray(v)) return;
+      if (NOM_CLASSES.includes(k)) v.forEach((x) => out.push(k + "=" + x));
+      else (NOM_HOSTS[k] || []).forEach((x) => out.push(x));
     });
-  });
-  return out.sort((a, b) => (a.cf == "tag" ? 0 : 1) - (b.cf == "tag" ? 0 : 1) || a.km - b.km).slice(0, 6);
+  return [...new Set(out)].slice(0, 5);
 }
-async function overpass(p, lat, lon) {
-  const F = PF[p.id];
-  if (!F) return [];
-  const q =
-    "[out:json][timeout:25];(" +
-    F.map((f) => 'nwr["name"]' + condQ(f.c) + "(around:7000," + lat + "," + lon + ");").join("") +
-    ");out center 80;";
-  const r = await fetch("https://overpass-api.de/api/interpreter", {
-    method: "POST",
-    body: "data=" + encodeURIComponent(q),
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-  });
-  if (!r.ok) throw { code: "net" };
-  return parseOSM(await r.json(), lat, lon, p);
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function nearbyPlaces(p, lat, lon) {
+  const qs = nomQueries(p.id);
+  if (!qs.length) return [];
+  const d = 0.065, // about 7 km around the point
+    vb = [lon - d, lat + d, lon + d, lat - d].map((x) => x.toFixed(4)).join(","),
+    seen = new Set(),
+    out = [];
+  let reached = false;
+  for (let i = 0; i < qs.length; i++) {
+    if (i) await pause(1100);
+    let j;
+    try {
+      const r = await fetch(
+        "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=20&bounded=1&accept-language=ar" +
+          "&extratags=1&namedetails=1&addressdetails=1&viewbox=" + vb + "&q=" + encodeURIComponent("[" + qs[i] + "]"),
+      );
+      if (!r.ok) continue;
+      j = await r.json();
+      reached = true;
+    } catch (_) {
+      continue;
+    }
+    (j || []).forEach((e) => {
+      const nd = e.namedetails || {},
+        n = nd["name:ar"] || nd.name || e.name,
+        la = +e.lat,
+        lo = +e.lon;
+      if (!n || !isFinite(la) || !isFinite(lo) || seen.has(n)) return;
+      const t = { ...(e.extratags || {}), [e.category]: e.type, name: nd.name || n, "name:ar": nd["name:ar"] },
+        m = osmMatch(p.id, t),
+        km = hav(lat, lon, la, lo);
+      if (!m || km > 7.5) return;
+      seen.add(n);
+      const a = e.address || {};
+      out.push({
+        n,
+        lat: la,
+        lon: lo,
+        km,
+        hours: t.opening_hours || "",
+        addr: [a.road, a.suburb || a.neighbourhood, a.city || a.town].filter(Boolean).join("، "),
+        fee: t.fee || "",
+        web: t.website || "",
+        fac: m.fac,
+        cf: m.cf,
+      });
+    });
+  }
+  if (!reached) throw { code: "net" };
+  return out.sort((a, b) => (a.cf == "tag" ? 0 : 1) - (b.cf == "tag" ? 0 : 1) || a.km - b.km).slice(0, 6);
 }
 const LVc = (w) =>
   w == "x" ? (X.lv = X.lv || { s: "idle", res: [] }) : (S.tmp.plv = S.tmp.plv || { s: "idle", res: [] });
@@ -5047,7 +5077,7 @@ async function lvFind(w) {
             return geocode(txt.trim());
           })()
         : await geo();
-    st.res = await overpass(p, c.lat, c.lon);
+    st.res = await nearbyPlaces(p, c.lat, c.lon);
     st.s = st.res.length ? "ok" : "empty";
   } catch (e) {
     st.s = "err";
