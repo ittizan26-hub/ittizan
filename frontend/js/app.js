@@ -2412,7 +2412,8 @@ function finishX(r) {
   X.run = false;
   clearInterval(XI);
   X.el = X.acc;
-  X.full = X.dur ? r || X.el >= X.dur * 60 : true;
+  // a challenge step counts only after its full minutes, whatever timer was chosen
+  X.full = X.kind == "cs" ? X.el >= X.it.m * 60 : X.dur ? r || X.el >= X.dur * 60 : true;
   X.ph = "done";
   S.xs = null;
   save();
@@ -2529,7 +2530,7 @@ function xview() {
 ${c ? `<div class="card"><h3>تقدّمك في التحدي</h3><p>${cp} من ${nd} دقيقة · يمكنك تقسيمها على عدة جلسات</p><div class="bar"><i style="width:${Math.min(100, (cp / nd) * 100)}%"></i></div></div>` : ""}
 ${D.s.length ? `<h2>كيف تنفّذه</h2><div class="card">${D.s.map((t, i) => `<div class="row" style="gap:16px;align-items:flex-start;padding:8px 0"><span class="tag" style="flex:none">${i + 1}</span><p style="margin:0;color:var(--tx)">${t}</p></div>`).join("")}</div>` : ""}
 ${D.b.length ? `<h2>فوائده</h2><div class="card">${D.b.map((t) => `<p style="margin:0;padding:4px 0;color:var(--tx)">${ic("check")}${t}</p>`).join("")}</div>` : ""}${D.m ? `<h2>التحضير</h2><div class="card"><p style="margin:0;color:var(--tx)">${D.m}</p></div>` : ""}
-${X.kind == "act" ? journey() : ""}${X.kind == "cu" ? `<div class="row" style="margin:16px 0 0"><button class="btn gh" onclick="openSC('cuedit','${X.id}')">تعديل النشاط</button><button class="btn gh" onclick="askDelCu('${X.id}')">حذف النشاط</button></div>` : ""}<h2>كم تبي تقضي؟</h2><p>المدة المقترحة ${X.sug} دقيقة، لكن الاختيار لك.</p><div style="margin-top:16px">${QD.map((m) => `<span class="chip ${!X.nt && !X.cu && X.dur == m ? "on" : ""}" onclick="X.nt=false;X.cu=false;X.dur=${m};X.err='';rr()">${m} دقيقة</span>`).join("")}<span class="chip ${!X.nt && X.cu ? "on" : ""}" onclick="X.nt=false;X.cu=true;rr()">مخصص</span><span class="chip ${X.nt ? "on" : ""}" onclick="X.nt=true;X.err='';rr()">بدون مؤقت</span></div>
+${X.kind == "act" ? journey() : ""}${X.kind == "cu" ? `<div class="row" style="margin:16px 0 0"><button class="btn gh" onclick="openSC('cuedit','${X.id}')">تعديل النشاط</button><button class="btn gh" onclick="askDelCu('${X.id}')">حذف النشاط</button></div>` : ""}<h2>كم تبي تقضي؟</h2><p>${X.kind == "cs" ? "تُحتسب الخطوة بعد " + X.it.m + " دقيقة كاملة، وأي وقت أقل يُحفظ في سجلك." : "المدة المقترحة " + X.sug + " دقيقة، لكن الاختيار لك."}</p><div style="margin-top:16px">${QD.map((m) => `<span class="chip ${!X.nt && !X.cu && X.dur == m ? "on" : ""}" onclick="X.nt=false;X.cu=false;X.dur=${m};X.err='';rr()">${m} دقيقة</span>`).join("")}<span class="chip ${!X.nt && X.cu ? "on" : ""}" onclick="X.nt=false;X.cu=true;rr()">مخصص</span><span class="chip ${X.nt ? "on" : ""}" onclick="X.nt=true;X.err='';rr()">بدون مؤقت</span></div>
 ${X.cu && !X.nt ? `<input id="xc" type="number" min="1" max="240" step="1" inputmode="numeric" aria-label="عدد الدقائق" placeholder="عدد الدقائق" value="${esc(X.cv || "")}" oninput="X.cv=this.value;X.err=''">` : ""}${X.err ? `<p role="alert" style="color:var(--tx);font-weight:600">${X.err}</p>` : ""}
 <div class="xf">${X.kind == "ch" && X.it.f && !S.chDone.includes(X.id) ? `<button class="btn gh" onclick="inv('${esc(X.it.t)}')">ادعُ فرداً من عائلتك</button>` : ""}${X.kind == "act" ? `<button class="btn gh" onclick="toggleSave('a'+X.id)">${S.saved.includes("a" + X.id) ? "محفوظ في المفضلة" : "احفظه لوقت لاحق"}</button>` : ""}${X.kind == "act" && X.part == "group" ? `<button class="btn" onclick="schedFromX()">جدولة ودعوة</button><button class="btn sec" style="margin-top:8px" onclick="startX()">ابدأ النشاط الآن</button>` : `<button class="btn" onclick="startX()">${X.kind == "cs" ? "ابدأ الخطوة" : c ? "ابدأ التحدي" : "ابدأ النشاط"}</button>${X.kind == "cu" ? "" : `<button class="btn sec" style="margin-top:8px" onclick="schedFromX()">جدولة النشاط</button>`}`}</div></div>`;
   if (X.ph == "run") {
@@ -4324,7 +4325,7 @@ function placesTab() {
     )
     .join(
       "",
-    )}</div>${lo.t == "other" ? `<input aria-label="المدينة أو الحي" maxlength="60" placeholder="اكتب المدينة أو الحي" value="${esc(lo.txt || "")}" oninput="S.ploc.txt=this.value;save()" style="margin-top:8px">` : '<p style="margin:8px 0 0;font-size:calc(14px*var(--ts,1))">خرائط جوجل ستستخدم موقعك الحالي إن سمحت لها، ولا نشارك موقعك.</p>'}</div>${PLACES.map((p) => plCard(p)).join("")}`;
+    )}</div>${lo.t == "other" ? `<input aria-label="المدينة أو الحي" maxlength="60" placeholder="اكتب المدينة أو الحي" value="${esc(lo.txt || "")}" oninput="S.ploc.txt=this.value;save()" style="margin-top:8px">` : '<p style="margin:8px 0 0;font-size:calc(14px*var(--ts,1))">لا نطلب موقعك إلا عندما تضغط «استخدم موقعي» بعد اختيار نوع المكان، ولا نحفظه ولا نشاركه.</p>'}</div>${PLACES.map((p) => plCard(p)).join("")}`;
 }
 function plview() {
   const p = PLACES.find((x) => x.n == PL);
@@ -5058,8 +5059,8 @@ const lvMsg = (c) =>
     unsupported: "جهازك لا يدعم تحديد الموقع. اكتب المنطقة يدوياً.",
     unavailable: "تعذّر تحديد موقعك. اكتب المنطقة يدوياً.",
     noarea: "اكتب المدينة أو الحي أولاً، أو تأكد من كتابته.",
-    net: "تعذّر الاتصال بمصدر الأماكن. تقدر تبحث في خرائط جوجل بدلاً من ذلك.",
-  })[c] || "تعذّر الاتصال بمصدر الأماكن. تقدر تبحث في خرائط جوجل بدلاً من ذلك.";
+    net: "تعذّر الاتصال بمصدر الأماكن. تقدر تستخدم زر «ابحث في الخرائط» بدلاً من ذلك.",
+  })[c] || "تعذّر الاتصال بمصدر الأماكن. تقدر تستخدم زر «ابحث في الخرائط» بدلاً من ذلك.";
 async function lvFind(w) {
   const st = LVc(w),
     p = w == "x" ? PLACES.find((q) => q.id == X.pl) : PLACES.find((q) => q.n == PL),
@@ -5157,7 +5158,7 @@ ${
       ]
         .map(([k, l]) => `<span class="chip ${X.lm == k ? "on" : ""}" onclick="X.lm='${k}';rr()">${l}</span>`)
         .join("")}</div>
-${X.lm == "other" ? `<input aria-label="المدينة أو الحي" maxlength="60" placeholder="اكتب المدينة أو الحي" value="${esc(X.lt || "")}" oninput="X.lt=this.value" style="margin-top:8px">` : X.lm == "near" ? '<p style="margin:8px 0 0;font-size:calc(14px*var(--ts,1))">لا نطلب موقعك إلا عندما تضغط «استخدم موقعي» بعد اختيار نوع المكان. خرائط جوجل تستخدم موقعك الحالي عند فتحها.</p>' : ""}
+${X.lm == "other" ? `<input aria-label="المدينة أو الحي" maxlength="60" placeholder="اكتب المدينة أو الحي" value="${esc(X.lt || "")}" oninput="X.lt=this.value" style="margin-top:8px">` : X.lm == "near" ? '<p style="margin:8px 0 0;font-size:calc(14px*var(--ts,1))">لا نطلب موقعك إلا عندما تضغط «استخدم موقعي» بعد اختيار نوع المكان، ولا نحفظه ولا نشاركه.</p>' : ""}
 <div style="display:grid;gap:8px;margin-top:16px">${optB(!X.pl, "home", "بدون مكان محدد", "في البيت أو أي مكان يناسبك", "X.pl=null;X.pv=null;X.lv=null;rr()")}${L.map((q) => optB(X.pl == q.id, "pin", q.n, q.c + " · نبحث عن: " + facList(q.id), `X.pl='${q.id}';X.pv=null;X.lv=null;rr()`)).join("")}</div>
 ${p ? `<div class="card" style="margin-top:16px"><h3>${p.n}</h3><div class="row sp" style="padding:6px 0"><span class="mu">مدة النشاط</span><b>${dur}</b></div><div class="row sp" style="padding:6px 0"><span class="mu">وقت الوصول</span><span>غير متوفر</span></div><div class="row sp" style="padding:6px 0"><span class="mu">ساعات العمل والسعر</span><span>في خرائط جوجل</span></div><p style="margin:8px 0 0;font-size:calc(14px*var(--ts,1))">مدة النشاط هي وقت النشاط نفسه. وقت الوصول والمسافة وساعات العمل والأسعار لا نملك بياناتها الموثّقة، فاعرضها من خرائط جوجل.</p><a class="btn sec sm" style="margin-top:12px" href="${mapsUrlX(p, X.lm, X.lt)}" target="_blank" rel="noopener">${ic("pin")}ابحث في خرائط جوجل</a></div>` : ""}
 ${p ? liveBlock("x", p) : ""}${X.pv ? `<p role="status" style="margin:12px 0 0"><b>المكان المختار:</b> ${esc(X.pv.n)}</p>` : ""}<p style="margin:12px 0 0;font-size:calc(14px*var(--ts,1))">أنواع الأماكن أعلاه عامة. الأماكن الحقيقية بأسمائها تظهر فقط عند طلبها من OpenStreetMap، ولا نعرض أسماء أو أسعاراً من عندنا.</p>`
