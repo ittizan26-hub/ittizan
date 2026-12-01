@@ -155,6 +155,7 @@ const D = {
   tt: "",
   cp: {},
   mins: 0,
+  smIds: [], // user_activity ids finished from the "كيف حالك" results (kept on this device, not in the database)
   xs: null,
   dis: [],
   bd: [],
@@ -704,7 +705,7 @@ const DB = {
     const u = await uid();
     if (!u) return false;
     const [a, c, l, fo, f, fv, cu, sc, iv] = await Promise.all([
-      SBC.from("user_activities").select("activity_id,custom_activity_id,status,started_at,completed_at,minutes"),
+      SBC.from("user_activities").select("user_activity_id,activity_id,custom_activity_id,status,started_at,completed_at,minutes"),
       SBC.from("user_challenges").select(
         "user_challenge_id,status,started_at,completed_at,paused_ms,stopped_at,challenges(challenge_key,challenge_name)",
       ),
@@ -723,7 +724,7 @@ const DB = {
     }
     const fresh = S.puid !== u;
     if (fresh) {
-      ["saved", "done", "chDone", "chJoin", "hist", "streak", "cust", "cs", "ch2", "fb", "sched", "cp", "mins", "xs", "dis", "sdis", "bd", "phAsked"].forEach(
+      ["saved", "done", "chDone", "chJoin", "hist", "streak", "cust", "cs", "ch2", "fb", "sched", "cp", "mins", "smIds", "xs", "dis", "sdis", "bd", "phAsked"].forEach(
         (k) => (S[k] = structuredClone(D[k])),
       );
       S.puid = u;
@@ -762,7 +763,15 @@ const DB = {
       const x = r.custom_activity_id ? CU[r.custom_activity_id] : ACTS.find((q) => q.id == r.activity_id);
       if (!x) return;
       mins += r.minutes || 0;
-      if (r.status == "completed") H.push({ t: x.t, at: T(r.completed_at), type: "activity", i: x.i, min: r.minutes || undefined });
+      if (r.status == "completed")
+        H.push({
+          t: x.t,
+          at: T(r.completed_at),
+          type: "activity",
+          i: x.i,
+          min: r.minutes || undefined,
+          src: (S.smIds || []).includes(r.user_activity_id) ? "smart" : undefined,
+        });
       else if (r.minutes) H.push({ t: x.t, at: T(r.started_at), type: "activity", part: true, i: x.i, min: r.minutes });
     });
     /* challenges: the latest row of each challenge holds its state; logs hold the progress */
@@ -2455,6 +2464,7 @@ function saveX(next) {
     } else S.hist.unshift({ t: it.t, at: Date.now(), type: "session" });
   } else if (X.full) {
     finish(it.t, "activity", X.src);
+    if (X.src == "smart" && X.uaid) S.smIds = [...(S.smIds || []), X.uaid];
     if (X.kind == "act" || X.kind == "cu") DB.completeActivity(X.uaid, X.kind == "cu" ? cuOf(X.id) : X.id, m, X.kind == "cu");
   } else {
     S.hist.unshift({ t: it.t, at: Date.now(), type: "activity", part: true, i: it.i, src: X.src });
@@ -5686,11 +5696,12 @@ const itm = (x) =>
     : x.type == "ch"
       ? CHM.find((c) => c.id == x.id)
       : PLACES.find((p) => p.id == x.id);
-const actCard = (a, why) =>
-  `<div class="card fade ca"><div class="ct"><h3>${a.t}</h3>${fav("a" + a.id)}</div><p class="cd">${adesc(a)}</p><p class="cm">${a.m} دقيقة · ${actFit(a)}</p><button class="btn sec sm cb" onclick="startA(${a.id},0)">عرض التفاصيل</button></div>`;
+/* src "smart" marks activities opened from the "كيف حالك" results, so the profile can count them */
+const actCard = (a, why, src) =>
+  `<div class="card fade ca"><div class="ct"><h3>${a.t}</h3>${fav("a" + a.id)}</div><p class="cd">${adesc(a)}</p><p class="cm">${a.m} دقيقة · ${actFit(a)}</p><button class="btn sec sm cb" onclick="startA(${a.id},0${src ? ",'" + src + "'" : ""})">عرض التفاصيل</button></div>`;
 const anyCard = (x) => {
   const o = itm(x);
-  return x.type == "act" ? actCard(o, x.why) : x.type == "ch" ? chCard(o, x.why) : plCard(o, x.why);
+  return x.type == "act" ? actCard(o, x.why, "smart") : x.type == "ch" ? chCard(o, x.why) : plCard(o, x.why);
 };
 const TN = { act: "الأنشطة", ch: "التحديات", pl: "الأماكن" };
 function srTop(x) {
@@ -5702,7 +5713,7 @@ function srTop(x) {
     lab = TN[x.type];
   const prim =
     x.type == "act"
-      ? `<button class="btn" style="margin-top:24px" onclick="startA(${o.id},0)">عرض التفاصيل</button>`
+      ? `<button class="btn" style="margin-top:24px" onclick="startA(${o.id},0,'smart')">عرض التفاصيل</button>`
       : x.type == "ch"
         ? `<button class="btn" style="margin-top:24px" onclick="openCV('${o.id}')">عرض التحدي</button>`
         : `<a class="btn" style="margin-top:24px" href="${mapsUrl(o)}" target="_blank" rel="noopener">${ic("pin")}ابحث في الخرائط</a>`;
