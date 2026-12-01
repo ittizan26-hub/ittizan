@@ -2700,6 +2700,14 @@ const locTxt = (z) =>
     : z.loc.t == "near"
       ? "قريب من موقعي" + (z.loc.txt ? " · " + z.loc.txt : "")
       : z.loc.txt || "مكان آخر";
+/* Without notification permission a reminder still works: remShow opens a window inside the app
+   while it is open. So a refused permission keeps the reminder and only explains the limit. */
+const remNoteOf = (r) =>
+  r == "ok"
+    ? ""
+    : r == "denied"
+      ? "الإشعارات غير مسموحة لهذا الموقع، فسيظهر التذكير داخل التطبيق فقط عندما يكون مفتوحاً. للسماح بها افتح إعدادات الموقع في المتصفح (رمز القفل بجانب العنوان)."
+      : "المتصفح لا يدعم الإشعارات، فسيظهر التذكير داخل التطبيق فقط عندما يكون مفتوحاً.";
 async function remPerm() {
   if (!("Notification" in window)) return "unsupported";
   if (Notification.permission == "granted") return "ok";
@@ -3094,7 +3102,6 @@ async function saveSC() {
     rr();
     rs = await remPerm();
     z.busy = false;
-    if (rs != "ok") rem = null;
   }
   const it = {
     id: z.editId || crypto.randomUUID(),
@@ -3112,12 +3119,7 @@ async function saveSC() {
     loc: z.loc,
     ts,
     remind: rem,
-    remNote:
-      rs == "ok"
-        ? ""
-        : rs == "denied"
-          ? "لم يُمنح إذن الإشعارات، فلم يُفعَّل التذكير."
-          : "المتصفح لا يدعم الإشعارات، فلم يُفعَّل التذكير.",
+    remNote: rem === null ? "" : remNoteOf(rs),
     part: z.part,
     pl: z.pl || null,
     pv: z.pv || null,
@@ -3224,22 +3226,10 @@ function startSched(id) {
 async function setRem(id, v) {
   const z = S.sched.find((x) => x.id == id);
   if (!z) return;
-  if (v !== null) {
-    const r = await remPerm();
-    if (r != "ok") {
-      z.remNote =
-        r == "denied"
-          ? "لم يُمنح إذن الإشعارات، فلم يُفعَّل التذكير."
-          : "المتصفح لا يدعم الإشعارات، فلم يُفعَّل التذكير.";
-      z.remind = null;
-      DB.saveSched(z);
-      save();
-      return rr();
-    }
-  }
+  const r = v === null ? "ok" : await remPerm();
   z.remind = v;
   z.fired = false;
-  z.remNote = "";
+  z.remNote = remNoteOf(r);
   DB.saveSched(z);
   save();
   rr();
@@ -3266,7 +3256,7 @@ function svview() {
   if (!z) return '<div class="scr"><button class="chip" onclick="go(\'sl\')">→ رجوع</button></div>';
   const up = upc().includes(z);
   return `<div class="scr fade"><button class="chip" onclick="goAct('sched')">→ رجوع</button><h1 style="margin-top:16px">تفاصيل النشاط</h1><span class="tag">${z.kind == "cu" ? "من اختياري" : "مقترح"}</span>${infoCard(z)}
-${up ? `<h2>التذكير</h2><div>${[null, 0, 10, 30, 60].map((v) => `<span class="chip ${z.remind === v ? "on" : ""}" onclick="setRem('${z.id}',${v})">${remTxt(v)}</span>`).join("")}</div>` : ""}${invBox(z)}
+${up ? `<h2>التذكير</h2><div>${[null, 0, 10, 30, 60].map((v) => `<span class="chip ${z.remind === v ? "on" : ""}" onclick="setRem('${z.id}',${v})">${remTxt(v)}</span>`).join("")}</div>${z.remNote && z.remind != null ? `<p role="status" style="margin:8px 0 0;font-size:calc(14px*var(--ts,1))">${z.remNote}</p>` : ""}` : ""}${invBox(z)}
 ${up ? `<div style="margin-top:24px">${Date.now() >= z.ts - 9e5 ? `<button class="btn" onclick="startSched('${z.id}')">ابدأ النشاط</button>` : `<p>يمكن البدء قبل الموعد بـ 15 دقيقة.</p>`}<button class="btn sec" style="margin-top:8px" onclick="openSC('',0,'${z.id}')">تعديل الموعد</button><button class="btn gh" onclick="askCancel('${z.id}')">إلغاء الموعد</button></div>` : `<p style="margin-top:16px">${z.status == "done" ? "أنجزت هذا النشاط" + (z.actual ? " لمدة " + z.actual + " دقيقة" : "") : z.status == "cancelled" ? "تم إلغاء هذا الموعد" : "فات موعد هذا النشاط"}.</p>`}</div>`;
 }
 
