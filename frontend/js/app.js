@@ -4980,14 +4980,35 @@ const geo = () =>
 /* "Discover nearby" calls OpenStreetMap (Nominatim) directly from the user's device with an
    approximate location (rounded to about 1 km), because the public OSM servers reject requests
    from the Supabase cloud (tested 2026-10-27). The location is not stored anywhere. */
+/* Arabic text compared loosely: no diacritics, one form of alef/teh marbuta/yeh, no "ال", no admin words */
+const arNorm = (t) =>
+  String(t || "")
+    .replace(/[\u064B-\u065F\u0640]/g, "")
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .split(/[\s,،\-]+/)
+    .map((w) => w.replace(/^ال/, ""))
+    .filter((w) => w.length > 1 && !["محافظه", "منطقه", "مدينه", "حي"].includes(w));
+/* A typed area such as "العزيزية، مكة" matches many places, and every place in the region
+   carries "منطقة مكة المكرمة". So results are ranked by how many typed words appear in the
+   place's own names (district, city, governorate), not the region; ties keep Nominatim's order. */
+const GEO_KEYS = ["neighbourhood", "quarter", "suburb", "village", "town", "city", "municipality", "county", "province", "state_district"];
 async function geocode(q) {
   const r = await fetch(
-    "https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=ar&q=" + encodeURIComponent(q),
+    "https://nominatim.openstreetmap.org/search?format=json&limit=10&addressdetails=1&accept-language=ar&countrycodes=sa&q=" +
+      encodeURIComponent(q),
   );
   if (!r.ok) throw { code: "net" };
   const j = await r.json();
   if (!j.length) throw { code: "noarea" };
-  return { lat: +j[0].lat, lon: +j[0].lon };
+  const words = arNorm(q);
+  const score = (x) => {
+    const own = arNorm([x.name, ...GEO_KEYS.map((k) => (x.address || {})[k])].join(" ")).join(" ");
+    return words.filter((w) => own.includes(w)).length;
+  };
+  const best = j.map((x, i) => ({ x, i, s: score(x) })).sort((a, b) => b.s - a.s || a.i - b.i)[0].x;
+  return { lat: +best.lat, lon: +best.lon };
 }
 /* Nearby places come from Nominatim (OpenStreetMap's search), not Overpass: in Dec 2026 every
    public Overpass server we tried was unreachable from Saudi networks (Wi-Fi and mobile data),
