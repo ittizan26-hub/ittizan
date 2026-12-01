@@ -815,7 +815,10 @@ const DB = {
       }
     });
     /* focus sessions */
-    fo.data.forEach((r) => H.push({ t: "جلسة تركيز " + r.minutes + " دقيقة", at: T(r.completed_at), type: "focus" }));
+    fo.data.forEach((r) => {
+      mins += r.minutes || 0; // focus time counts in the "دقيقة" total too
+      H.push({ t: "جلسة تركيز " + r.minutes + " دقيقة", at: T(r.completed_at), type: "focus" });
+    });
     H.sort((x, y) => y.at - x.at);
     S.hist = H;
     S.done = H.filter((h) => !h.part && h.type != "session").length;
@@ -1490,6 +1493,7 @@ function runF() {
       clearInterval(tm);
       S.run = false;
       S.fr = S.fsec;
+      S.mins = (S.mins || 0) + Math.round(S.fsec / 60);
       finish("جلسة تركيز", "focus");
       DB.addFocus(S.fsec / 60);
       toast("انتهت الجلسة");
@@ -2098,6 +2102,7 @@ function doneF() {
   F.el = F.dur * 60;
   F.ph = "done";
   F.full = true;
+  S.mins = (S.mins || 0) + F.dur;
   finish("جلسة تركيز " + F.dur + " دقيقة", "focus");
   DB.addFocus(F.dur);
   render();
@@ -2111,6 +2116,7 @@ function endF() {
   F.full = false;
   const m = Math.round(F.el / 60);
   if (F.el >= 300) {
+    S.mins = (S.mins || 0) + m;
     finish("جلسة تركيز " + m + " دقيقة", "focus");
     DB.addFocus(m);
   }
